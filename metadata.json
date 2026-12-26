@@ -1,0 +1,6 @@
+{
+  "name": "BYTE",
+  "description": "Enterprise self-hosted AI workspace with multi-model routing, document intelligence, AI agents, research, code assistance, data analysis, voice, vision, education, and team collaboration backed by PostgreSQL.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

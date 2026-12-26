@@ -1,0 +1,1151 @@
+import React, { useState, useRef, useEffect } from 'react';
+import {
+  Send,
+  Square,
+  Globe,
+  Paperclip,
+  Brain,
+  Copy,
+  Check,
+  RotateCcw,
+  GitBranch,
+  Share2,
+  Download,
+  ThumbsUp,
+  ThumbsDown,
+  Pencil,
+  Archive,
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  FileText,
+  Pin,
+  ArrowLeft,
+  Sparkles,
+  Settings,
+  Plus,
+  Menu,
+} from 'lucide-react';
+import { authFetch, getAuthToken } from '../lib/firebase.ts';
+import { useAppStore } from '../store/useAppStore.ts';
+import { MarkdownRenderer } from '../components/MarkdownRenderer.tsx';
+import { SkeletonMessageLines } from '../components/Skeleton.tsx';
+import type { ChatMessage, Conversation, DocumentItem, MessageSource, ModelItem, ProjectItem } from '../types/app.ts';
+
+interface ChatViewProps {
+  activeConversation: Conversation | null;
+  messages: ChatMessage[];
+  setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
+  onConversationCreated: (conv: Conversation) => void;
+  onRefreshConversations: () => void;
+  onNewChat: () => void;
+  documents: DocumentItem[];
+  projects: ProjectItem[];
+}
+
+const STARTER_PROMPTS = [
+  'Explain Artificial Intelligence',
+  'Help me write Python code',
+  'Explain Machine Learning with examples',
+  'Create a Full Stack project roadmap',
+];
+
+export function ChatView({
+  activeConversation,
+  messages,
+  setMessages,
+  onConversationCreated,
+  onRefreshConversations,
+  onNewChat,
+  documents,
+  projects,
+}: ChatViewProps) {
+  const {
+    selectedModel,
+    setSelectedModel,
+    thinkingLevel,
+    setThinkingLevel,
+    useWebSearch,
+    setUseWebSearch,
+    useMemory,
+    setUseMemory,
+    attachedDocIds,
+    setAttachedDocIds,
+    activeProjectId,
+    setActiveProjectId,
+    setActiveConversationId,
+    setActiveSection,
+    setMobileMenuOpen,
+  } = useAppStore();
+
+  const [input, setInput] = useState('');
+  const [streaming, setStreaming] = useState(false);
+  const [streamText, setStreamText] = useState('');
+  const [streamThought, setStreamThought] = useState('');
+  const [streamSources, setStreamSources] = useState<MessageSource[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<number | null>(null);
+  const [expandedThoughts, setExpandedThoughts] = useState<Record<number, boolean>>({});
+  const [showDocPicker, setShowDocPicker] = useState(false);
+  const [editingMsgId, setEditingMsgId] = useState<number | null>(null);
+  const [editingContent, setEditingContent] = useState('');
+  const [renaming, setRenaming] = useState(false);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [shareNotice, setShareNotice] = useState<string | null>(null);
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
+  const [catalogModels, setCatalogModels] = useState<ModelItem[]>([]);
+  const [cohereConfigured, setCohereConfigured] = useState(false);
+  const [openrouterConfigured, setOpenrouterConfigured] = useState(false);
+  const [groqConfigured, setGroqConfigured] = useState(false);
+  const [ollamaConfigured, setOllamaConfigured] = useState(false);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const scrollEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    authFetch('/api/v1/models')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data) {
+          setCatalogModels(data.models ?? []);
+          setCohereConfigured(Boolean(data.cohereConfigured));
+          setOpenrouterConfigured(Boolean(data.openrouterConfigured));
+          setGroqConfigured(Boolean(data.groqConfigured));
+          setOllamaConfigured(Boolean(data.ollamaConfigured));
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const selectedModelItem = catalogModels.find((m) => m.id === selectedModel);
+  const isCohereSelected = selectedModelItem
+    ? selectedModelItem.provider === 'cohere'
+    : selectedModel.startsWith('command-');
+  const isGroqSelected = selectedModelItem
+    ? selectedModelItem.provider === 'groq'
+    : selectedModel === 'openai/gpt-oss-20b';
+  const isOllamaCloudSelected = selectedModelItem
+    ? selectedModelItem.provider === 'ollama-cloud'
+    : selectedModel === 'gemma4:31b' ||
+      selectedModel === 'kimi-k2.6' ||
+      selectedModel === 'glm-5.3' ||
+      selectedModel === 'nemotron-3-super';
+  const isOpenRouterSelected = selectedModelItem
+    ? selectedModelItem.provider === 'openrouter'
+    : !isGroqSelected && selectedModel.includes('/');
+  const isGeminiSelected =
+    !isCohereSelected && !isOpenRouterSelected && !isGroqSelected && !isOllamaCloudSelected;
+  const showThinkingControl = selectedModelItem ? selectedModelItem.thinkingSupported : isGeminiSelected;
+
+  const activeProviderLabel = isGeminiSelected
+    ? 'Google Gemini'
+    : isCohereSelected
+      ? 'Cohere'
+      : isGroqSelected
+        ? 'Groq'
+        : isOllamaCloudSelected
+          ? 'Ollama Cloud'
+          : 'OpenRouter';
+
+  useEffect(() => {
+    scrollEndRef.current?.scrollIntoView({ behavior: streaming ? 'auto' : 'smooth' });
+  }, [messages, streamText, streaming]);
+
+  const sendMessage = async (
+    overridePrompt?: string,
+    opts?: { regenerateFromMessageId?: number; editMessageId?: number },
+  ) => {
+    const promptText = (overridePrompt ?? input).trim();
+    if (!promptText || streaming) return;
+
+    setError(null);
+    setFallbackNotice(null);
+    if (!overridePrompt) setInput('');
+    setStreaming(true);
+    setStreamText('');
+    setStreamThought('');
+    setStreamSources([]);
+
+    let convId = activeConversation?.id ?? null;
+
+    try {
+      if (!convId) {
+        const createRes = await authFetch('/api/v1/conversations', {
+          method: 'POST',
+          body: JSON.stringify({
+            title: 'New Conversation',
+            model: selectedModel,
+            thinkingLevel,
+            projectId: activeProjectId,
+          }),
+        });
+        const created = await createRes.json();
+        if (!createRes.ok) throw new Error(created.error || 'Could not create conversation.');
+        convId = created.conversation.id;
+        onConversationCreated(created.conversation);
+        setActiveConversationId(convId);
+      }
+
+      if (!opts?.regenerateFromMessageId && !opts?.editMessageId) {
+        const tempUserMsg: ChatMessage = {
+          id: -Date.now(),
+          conversationId: convId!,
+          role: 'user',
+          content: promptText,
+          createdAt: new Date().toISOString(),
+        };
+        setMessages((prev) => [...prev, tempUserMsg]);
+      } else if (opts.editMessageId) {
+        setMessages((prev) => {
+          const kept = prev.filter((m) => m.id < opts.editMessageId!);
+          return [
+            ...kept,
+            {
+              id: -Date.now(),
+              conversationId: convId!,
+              role: 'user',
+              content: promptText,
+              createdAt: new Date().toISOString(),
+            },
+          ];
+        });
+      } else if (opts.regenerateFromMessageId) {
+        setMessages((prev) => prev.filter((m) => m.id < opts.regenerateFromMessageId!));
+      }
+
+      const token = await getAuthToken();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      const response = await fetch('/api/v1/chat/stream', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          conversationId: convId,
+          prompt: promptText,
+          model: selectedModel,
+          thinkingLevel,
+          useWebSearch: isGeminiSelected ? useWebSearch : false,
+          useMemory,
+          documentIds: attachedDocIds,
+          regenerateFromMessageId: opts?.regenerateFromMessageId,
+          editMessageId: opts?.editMessageId,
+        }),
+        signal: controller.signal,
+      });
+
+      if (!response.ok || !response.body) {
+        const errBody = await response.json().catch(() => ({ error: 'Stream request failed.' }));
+        throw new Error(errBody.error || 'Could not reach AI service.');
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let currentEvent = 'message';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.replace(/\r$/, '');
+          if (!line) {
+            currentEvent = 'message';
+            continue;
+          }
+          if (line.startsWith(':')) continue;
+          if (line.startsWith('event: ')) {
+            currentEvent = line.slice(7).trim();
+          } else if (line.startsWith('data: ')) {
+            const raw = line.slice(6).trim();
+            if (!raw) continue;
+            try {
+              const payload = JSON.parse(raw);
+              if (currentEvent === 'meta') {
+                if (payload.ragSources?.length) setStreamSources(payload.ragSources);
+                if (payload.userMessageId) {
+                  setMessages((prev) =>
+                    prev.map((m) => (m.id < 0 && m.role === 'user' ? { ...m, id: payload.userMessageId } : m)),
+                  );
+                }
+              } else if (currentEvent === 'delta' && payload.text) {
+                setStreamText((t) => t + payload.text);
+              } else if (currentEvent === 'thought' && payload.text) {
+                setStreamThought((t) => t + payload.text);
+              } else if (currentEvent === 'fallback' && payload.reason) {
+                setFallbackNotice(payload.reason);
+                if (payload.toModel) setSelectedModel(payload.toModel);
+              } else if (currentEvent === 'done' && payload.message) {
+                setMessages((prev) => [...prev, payload.message as ChatMessage]);
+                setStreamText('');
+                setStreamThought('');
+                setStreamSources([]);
+                onRefreshConversations();
+              } else if (currentEvent === 'error') {
+                setError(payload.error || 'Generation failed.');
+                setStreamText('');
+                setStreamThought('');
+              }
+            } catch {
+              // ignore malformed SSE chunk
+            }
+          }
+        }
+      }
+    } catch (err) {
+      if ((err as Error).name !== 'AbortError') {
+        setError(err instanceof Error ? err.message : 'Something went wrong while generating.');
+      }
+    } finally {
+      abortRef.current = null;
+      setStreaming(false);
+    }
+  };
+
+  const stopGeneration = () => {
+    abortRef.current?.abort();
+    setStreaming(false);
+  };
+
+  const handleCopy = async (id: number, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId(null), 1600);
+    } catch {
+      // clipboard unavailable
+    }
+  };
+
+  const handleFeedback = async (msg: ChatMessage, value: 'up' | 'down') => {
+    const next = msg.feedback === value ? null : value;
+    setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, feedback: next } : m)));
+    try {
+      await authFetch(`/api/v1/messages/${msg.id}/feedback`, {
+        method: 'PATCH',
+        body: JSON.stringify({ feedback: next }),
+      });
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleRename = async () => {
+    if (!activeConversation || !renameDraft.trim()) return;
+    try {
+      await authFetch(`/api/v1/conversations/${activeConversation.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ title: renameDraft.trim() }),
+      });
+      setRenaming(false);
+      onRefreshConversations();
+    } catch {
+      setError('Could not rename conversation.');
+    }
+  };
+
+  const handleBranch = async (upToMessageId?: number) => {
+    if (!activeConversation) return;
+    try {
+      const res = await authFetch(`/api/v1/conversations/${activeConversation.id}/branch`, {
+        method: 'POST',
+        body: JSON.stringify({ upToMessageId }),
+      });
+      const data = await res.json();
+      if (res.ok && data.conversation) {
+        onConversationCreated(data.conversation);
+        setActiveConversationId(data.conversation.id);
+      }
+    } catch {
+      setError('Could not branch conversation.');
+    }
+  };
+
+  const handleShare = async () => {
+    if (!activeConversation) return;
+    try {
+      const res = await authFetch(`/api/v1/conversations/${activeConversation.id}/share`, {
+        method: 'POST',
+        body: JSON.stringify({ shared: !activeConversation.shared }),
+      });
+      const data = await res.json();
+      if (res.ok && data.conversation) {
+        onRefreshConversations();
+        if (data.conversation.shared && data.conversation.shareToken) {
+          const shareUrl = `${window.location.origin}/?shared=${data.conversation.shareToken}`;
+          await navigator.clipboard.writeText(shareUrl).catch(() => {});
+          setShareNotice('Read-only share link copied to clipboard.');
+          setTimeout(() => setShareNotice(null), 3500);
+        } else {
+          setShareNotice('Sharing disabled for this conversation.');
+          setTimeout(() => setShareNotice(null), 2500);
+        }
+      }
+    } catch {
+      setError('Could not update sharing permissions.');
+    }
+  };
+
+  const handleArchive = async () => {
+    if (!activeConversation) return;
+    await authFetch(`/api/v1/conversations/${activeConversation.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ archived: !activeConversation.archived }),
+    });
+    onRefreshConversations();
+  };
+
+  const handleExport = (format: 'md' | 'txt') => {
+    if (!messages.length) return;
+    const title = activeConversation?.title || 'byteai-conversation';
+    const lines = format === 'md' ? [`# ${title}`, ''] : [title, ''];
+    for (const m of messages) {
+      lines.push(format === 'md' ? `### ${m.role === 'user' ? 'You' : 'ByteAI'}` : `${m.role === 'user' ? 'You' : 'ByteAI'}:`);
+      lines.push(m.content, '');
+    }
+    const blob = new Blob([lines.join('\n')], {
+      type: format === 'md' ? 'text/markdown;charset=utf-8' : 'text/plain;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'chat'}.${format}`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const toggleDocAttach = (id: number) => {
+    setAttachedDocIds(
+      attachedDocIds.includes(id)
+        ? attachedDocIds.filter((d) => d !== id)
+        : [...attachedDocIds, id],
+    );
+  };
+
+  const toggleThought = (id: number) => {
+    setExpandedThoughts((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const headerBtnClass =
+    'inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-white/[0.08] dark:bg-[#141222] dark:text-slate-200 dark:hover:bg-white/[0.06] disabled:opacity-40';
+
+  return (
+    <div className="flex h-screen flex-col bg-slate-50 dark:bg-[#07060D]">
+      {/* Dedicated Chat Header matching ByteAI screenshot */}
+      <div className="flex h-16 shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-white/95 px-4 backdrop-blur-md dark:border-white/[0.06] dark:bg-[#0A0812]/95 lg:px-6 no-print">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(true)}
+            aria-label="Open menu"
+            className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 text-slate-600 lg:hidden dark:border-white/[0.08] dark:bg-[#141222] dark:text-slate-300"
+          >
+            <Menu className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSection('overview')}
+            className={headerBtnClass}
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span>Workspace</span>
+          </button>
+        </div>
+
+        {/* Centered ByteAI Brand */}
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-[#9D7BFF] to-[#7C5CFF] text-white shadow-lg shadow-[#7C5CFF]/30">
+            <Sparkles className="h-4.5 w-4.5" />
+          </div>
+          <div className="hidden text-left sm:block">
+            <p className="font-display text-sm font-bold leading-tight text-slate-900 dark:text-white">
+              ByteAI
+            </p>
+            <p className="text-[11px] leading-tight text-slate-500 dark:text-slate-400">
+              {activeProviderLabel}
+            </p>
+          </div>
+        </div>
+
+        {/* Right Utility Actions */}
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => window.print()}
+            disabled={!messages.length}
+            title="Print / Export PDF"
+            className={`hidden md:inline-flex ${headerBtnClass}`}
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>PDF</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleExport('txt')}
+            disabled={!messages.length}
+            title="Export TXT"
+            className={`hidden md:inline-flex ${headerBtnClass}`}
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>TXT</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleExport('md')}
+            disabled={!messages.length}
+            title="Export Markdown"
+            className={`hidden sm:inline-flex ${headerBtnClass}`}
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>MD</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSection('settings')}
+            className={`hidden sm:inline-flex ${headerBtnClass}`}
+          >
+            <Settings className="h-3.5 w-3.5" />
+            <span>Settings</span>
+          </button>
+          <button
+            type="button"
+            onClick={onNewChat}
+            className={headerBtnClass}
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">New chat</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Active Conversation Toolbar */}
+      {activeConversation && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white/70 px-4 py-2 dark:border-white/[0.05] dark:bg-[#0D0B17]/80 lg:px-6 no-print">
+          <div className="flex min-w-0 items-center gap-2">
+            {renaming ? (
+              <div className="flex items-center gap-2">
+                <input
+                  value={renameDraft}
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && handleRename()}
+                  className="rounded-lg border border-slate-300 bg-transparent px-2.5 py-1 text-xs focus:border-[#7C5CFF] focus:outline-none dark:border-white/15"
+                  autoFocus
+                />
+                <button
+                  type="button"
+                  onClick={handleRename}
+                  className="rounded-lg bg-[#7C5CFF] px-2.5 py-1 text-xs font-medium text-white"
+                >
+                  Save
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRenaming(false)}
+                  className="text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <>
+                {activeConversation.pinned && <Pin className="h-3 w-3 shrink-0 text-[#A78BFA]" />}
+                <h2 className="truncate text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  {activeConversation.title}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRenameDraft(activeConversation.title);
+                    setRenaming(true);
+                  }}
+                  aria-label="Rename conversation"
+                  className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-white/[0.06] dark:hover:text-white"
+                >
+                  <Pencil className="h-3 w-3" />
+                </button>
+              </>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1 text-xs">
+            <button
+              type="button"
+              onClick={() => handleBranch()}
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-white/[0.06] dark:hover:text-white"
+            >
+              <GitBranch className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Branch</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleShare}
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-white/[0.06] dark:hover:text-white"
+            >
+              <Share2 className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">{activeConversation.shared ? 'Shared' : 'Share'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleArchive}
+              title="Archive conversation"
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-white/[0.06] dark:hover:text-white"
+            >
+              <Archive className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {shareNotice && (
+        <div className="border-b border-[#7C5CFF]/30 bg-[#7C5CFF]/10 px-6 py-2 text-xs text-[#6D28D9] dark:text-[#C4B5FD]">
+          {shareNotice}
+        </div>
+      )}
+
+      {/* Messages Area */}
+      <div className="flex-1 overflow-y-auto px-4 py-6 lg:px-8">
+        <div className="mx-auto flex h-full max-w-3xl flex-col">
+          {messages.length === 0 && !streaming ? (
+            <div className="my-auto flex flex-col items-center py-10 text-center">
+              <div className="mb-6 flex h-16 w-16 items-center justify-center rounded-2xl border border-[#7C5CFF]/30 bg-[#7C5CFF]/12 text-[#7C5CFF] shadow-[0_0_50px_rgba(124,92,255,0.28)] dark:text-[#A78BFA]">
+                <Sparkles className="h-7 w-7" />
+              </div>
+
+              <h1 className="font-display text-3xl font-extrabold tracking-tight text-slate-900 sm:text-4xl dark:text-white">
+                What can I help with?
+              </h1>
+              <p className="mt-2.5 text-sm text-slate-500 dark:text-slate-400">
+                Ask anything. Learn, create, code and explore with ByteAI.
+              </p>
+
+              <div className="mt-8 grid w-full max-w-xl grid-cols-1 gap-3 sm:grid-cols-2">
+                {STARTER_PROMPTS.map((starter) => (
+                  <button
+                    key={starter}
+                    type="button"
+                    onClick={() => sendMessage(starter)}
+                    className="flex items-center gap-2.5 rounded-2xl border border-slate-200 bg-white px-4 py-3.5 text-left text-xs font-medium text-slate-700 transition-colors hover:border-[#7C5CFF]/50 hover:bg-slate-50 dark:border-white/[0.08] dark:bg-[#12101D] dark:text-slate-300 dark:hover:border-[#7C5CFF]/50 dark:hover:bg-[#181529]"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#7C5CFF] dark:text-[#A78BFA]" />
+                    <span>{starter}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-6 pb-4">
+              {messages.map((msg) => {
+                const isUser = msg.role === 'user';
+                return (
+                  <div key={msg.id} className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
+                    <div
+                      className={
+                        isUser
+                          ? 'max-w-[85%] rounded-2xl bg-gradient-to-r from-[#7C5CFF] to-[#936BFF] px-4 py-3 text-sm leading-relaxed text-white shadow-md shadow-[#7C5CFF]/20'
+                          : 'w-full min-w-0 max-w-full rounded-2xl border border-slate-200 bg-white p-5 dark:border-white/[0.07] dark:bg-[#141222]'
+                      }
+                    >
+                      {isUser ? (
+                        editingMsgId === msg.id ? (
+                          <div className="space-y-2">
+                            <textarea
+                              value={editingContent}
+                              onChange={(e) => setEditingContent(e.target.value)}
+                              rows={3}
+                              className="w-full rounded-xl border border-white/30 bg-white/10 p-2 text-sm text-white placeholder-white/60 focus:outline-none"
+                            />
+                            <div className="flex justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setEditingMsgId(null)}
+                                className="rounded px-2.5 py-1 text-xs text-white/80 hover:text-white"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const nextText = editingContent.trim();
+                                  setEditingMsgId(null);
+                                  if (nextText) sendMessage(nextText, { editMessageId: msg.id });
+                                }}
+                                className="rounded-lg bg-white px-2.5 py-1 text-xs font-semibold text-[#6D28D9]"
+                              >
+                                Save &amp; Send
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div>
+                            <p className="whitespace-pre-wrap">{msg.content}</p>
+                            <div className="mt-2 flex items-center justify-end gap-2 text-[11px] text-white/75">
+                              <span className="tabular-nums">
+                                {new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                              </span>
+                              {msg.id > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingMsgId(msg.id);
+                                    setEditingContent(msg.content);
+                                  }}
+                                  aria-label="Edit message"
+                                  className="rounded p-0.5 hover:bg-white/15"
+                                >
+                                  <Pencil className="h-3 w-3" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )
+                      ) : (
+                        <div>
+                          <div className="mb-2.5 flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                            <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-white">
+                              <Sparkles className="h-3.5 w-3.5 text-[#7C5CFF] dark:text-[#A78BFA]" />
+                              ByteAI
+                            </span>
+                            <span className="tabular-nums">
+                              {msg.model || 'gemini-helium'} ·{' '}
+                              {new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                            </span>
+                          </div>
+
+                          {msg.thoughtSummary && (
+                            <div className="mb-3 rounded-xl border border-slate-200 bg-slate-50 dark:border-white/[0.06] dark:bg-[#0E0C18]">
+                              <button
+                                type="button"
+                                onClick={() => toggleThought(msg.id)}
+                                className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-400"
+                              >
+                                <span className="inline-flex items-center gap-1.5">
+                                  <Brain className="h-3.5 w-3.5 text-[#7C5CFF] dark:text-[#A78BFA]" />
+                                  Reasoning summary
+                                </span>
+                                {expandedThoughts[msg.id] ? (
+                                  <ChevronDown className="h-3.5 w-3.5" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5" />
+                                )}
+                              </button>
+                              {expandedThoughts[msg.id] && (
+                                <div className="whitespace-pre-wrap border-t border-slate-200 px-3 py-2.5 text-xs leading-relaxed text-slate-600 dark:border-white/[0.06] dark:text-slate-400">
+                                  {msg.thoughtSummary}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          <MarkdownRenderer content={msg.content} />
+
+                          {msg.sources && msg.sources.length > 0 && (
+                            <div className="mt-4 border-t border-slate-200 pt-3 dark:border-white/[0.06]">
+                              <p className="mb-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">Sources</p>
+                              <div className="flex flex-wrap gap-x-4 gap-y-1.5 text-xs">
+                                {msg.sources.map((src, idx) =>
+                                  src.url.startsWith('#doc-') ? (
+                                    <span
+                                      key={`${src.url}-${idx}`}
+                                      className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300"
+                                    >
+                                      <FileText className="h-3 w-3 text-[#7C5CFF] dark:text-[#A78BFA]" />
+                                      <span>{src.title || 'Document source'}</span>
+                                    </span>
+                                  ) : (
+                                    <a
+                                      key={`${src.url}-${idx}`}
+                                      href={src.url}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 text-[#7C5CFF] hover:underline dark:text-[#A78BFA]"
+                                    >
+                                      <ExternalLink className="h-3 w-3" />
+                                      <span className="max-w-[240px] truncate">{src.title || src.url}</span>
+                                    </a>
+                                  ),
+                                )}
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="mt-3 flex flex-wrap items-center gap-1 border-t border-slate-100 pt-2.5 dark:border-white/[0.05]">
+                            <button
+                              type="button"
+                              onClick={() => handleCopy(msg.id, msg.content)}
+                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-white/[0.06] dark:hover:text-white"
+                            >
+                              {copiedId === msg.id ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                              <span>{copiedId === msg.id ? 'Copied' : 'Copy'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const prevUser = [...messages].reverse().find((m) => m.role === 'user' && m.id < msg.id);
+                                if (prevUser) sendMessage(prevUser.content, { regenerateFromMessageId: msg.id });
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-white/[0.06] dark:hover:text-white"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              <span>Regenerate</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleBranch(msg.id)}
+                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-white/[0.06] dark:hover:text-white"
+                            >
+                              <GitBranch className="h-3.5 w-3.5" />
+                              <span>Branch</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleFeedback(msg, 'up')}
+                              aria-label="Helpful"
+                              className={`rounded-lg p-1.5 ${
+                                msg.feedback === 'up'
+                                  ? 'text-emerald-500'
+                                  : 'text-slate-400 hover:bg-slate-100 dark:hover:bg-white/[0.06]'
+                              }`}
+                            >
+                              <ThumbsUp className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleFeedback(msg, 'down')}
+                              aria-label="Not helpful"
+                              className={`rounded-lg p-1.5 ${
+                                msg.feedback === 'down'
+                                  ? 'text-rose-500'
+                                  : 'text-slate-400 hover:bg-slate-100 dark:hover:bg-white/[0.06]'
+                              }`}
+                            >
+                              <ThumbsDown className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+
+              {streaming && (
+                <div className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-white/[0.07] dark:bg-[#141222]">
+                  <div className="mb-2 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-white">
+                      <Sparkles className="h-3.5 w-3.5 animate-pulse text-[#A78BFA]" />
+                      ByteAI
+                    </span>
+                    <span>Generating response...</span>
+                  </div>
+                  {streamThought && (
+                    <div className="mb-3 whitespace-pre-wrap rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 dark:border-white/[0.06] dark:bg-[#0E0C18] dark:text-slate-400">
+                      {streamThought}
+                    </div>
+                  )}
+                  {streamText ? (
+                    <MarkdownRenderer content={streamText} />
+                  ) : (
+                    <SkeletonMessageLines lines={3} />
+                  )}
+                  {streamSources.length > 0 && (
+                    <div className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+                      Using {streamSources.length} retrieved document passages
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {fallbackNotice && (
+            <div
+              role="status"
+              className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-200"
+            >
+              <span className="min-w-0 flex-1">{fallbackNotice}</span>
+              <div className="flex shrink-0 items-center gap-3">
+                {selectedModel === 'gemini-helium' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedModel('gemini-3.5-flash-lite');
+                      setThinkingLevel('minimal');
+                      setFallbackNotice(null);
+                      authFetch('/api/v1/users/me', {
+                        method: 'PATCH',
+                        body: JSON.stringify({
+                          defaultModel: 'gemini-3.5-flash-lite',
+                          defaultThinkingLevel: 'minimal',
+                        }),
+                      }).catch(() => {});
+                    }}
+                    className="rounded-lg bg-amber-600 px-2.5 py-1 font-semibold text-white transition-colors hover:bg-amber-700 dark:bg-amber-500/25 dark:text-amber-100 dark:hover:bg-amber-500/40"
+                  >
+                    Use Flash Lite (Fast)
+                  </button>
+                )}
+                <button type="button" onClick={() => setFallbackNotice(null)} className="font-medium hover:underline">
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
+          {error && (
+            <div
+              role="alert"
+              className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:border-rose-500/30 dark:bg-rose-950/30 dark:text-rose-300"
+            >
+              <span className="min-w-0 flex-1">{error}</span>
+              {(error.toLowerCase().includes('credit balance') ||
+                error.toLowerCase().includes('billing') ||
+                error.toLowerCase().includes('quota') ||
+                error.toLowerCase().includes('api_key')) &&
+                selectedModel !== 'gemini-helium' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedModel('gemini-helium');
+                      setError(null);
+                    }}
+                    className="shrink-0 rounded-lg bg-[#7C5CFF] px-3 py-1.5 text-xs font-medium text-white hover:brightness-110"
+                  >
+                    Switch to Gemini Helium
+                  </button>
+                )}
+            </div>
+          )}
+
+          <div ref={scrollEndRef} />
+        </div>
+      </div>
+
+      {/* Floating Rounded Composer Bar */}
+      <div className="shrink-0 px-4 pb-5 pt-2 lg:px-8 no-print">
+        <div className="mx-auto max-w-3xl">
+          <div className="rounded-2xl border border-slate-200 bg-white p-2 shadow-xl shadow-slate-900/5 dark:border-white/[0.09] dark:bg-[#13111E] dark:shadow-black/50">
+            <div className="flex flex-wrap items-center gap-2 px-1 pb-2">
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setShowDocPicker(!showDocPicker)}
+                  title="Attach documents for RAG context"
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    attachedDocIds.length > 0
+                      ? 'border-[#7C5CFF]/60 bg-[#7C5CFF]/15 text-[#6D28D9] dark:text-[#C4B5FD]'
+                      : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-white/[0.08] dark:bg-[#1A172B] dark:text-slate-300 dark:hover:bg-white/[0.08]'
+                  }`}
+                >
+                  <Paperclip className="h-3.5 w-3.5" />
+                  <span>{attachedDocIds.length > 0 ? `${attachedDocIds.length} doc(s)` : 'Docs'}</span>
+                </button>
+
+                {showDocPicker && (
+                  <div className="absolute bottom-10 left-0 z-30 w-64 rounded-2xl border border-slate-200 bg-white p-2.5 shadow-2xl dark:border-white/[0.09] dark:bg-[#161425]">
+                    <p className="px-2 py-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                      Attach documents for RAG
+                    </p>
+                    {documents.length === 0 ? (
+                      <p className="px-2 py-2 text-xs text-slate-400">No documents uploaded yet.</p>
+                    ) : (
+                      <div className="max-h-48 space-y-1 overflow-y-auto">
+                        {documents.map((doc) => (
+                          <label
+                            key={doc.id}
+                            className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-slate-100 dark:hover:bg-white/[0.06]"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={attachedDocIds.includes(doc.id)}
+                              onChange={() => toggleDocAttach(doc.id)}
+                              className="rounded border-slate-300 text-[#7C5CFF]"
+                            />
+                            <span className="truncate text-slate-700 dark:text-slate-200">{doc.title}</span>
+                          </label>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <select
+                value={selectedModel}
+                onChange={(e) => setSelectedModel(e.target.value)}
+                aria-label="Select AI model"
+                className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-[#7C5CFF] focus:outline-none dark:border-white/[0.08] dark:bg-[#1A172B] dark:text-slate-200"
+              >
+                <optgroup label="Gemini">
+                  <option value="gemini-helium">Gemini Helium</option>
+                  <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite</option>
+                </optgroup>
+                <optgroup label={cohereConfigured ? 'Cohere' : 'Cohere (Add COHERE_API_KEY in Secrets)'}>
+                  {(catalogModels.filter((m) => m.provider === 'cohere').length > 0
+                    ? catalogModels.filter((m) => m.provider === 'cohere')
+                    : [
+                        { id: 'command-a-03-2025', name: 'Command A (03-2025)' },
+                        { id: 'command-r-plus-08-2024', name: 'Command R+ (08-2024)' },
+                        { id: 'command-r-08-2024', name: 'Command R (08-2024)' },
+                        { id: 'command-r7b-12-2024', name: 'Command R7B (12-2024)' },
+                      ]
+                  ).map((m) => (
+                    <option key={m.id} value={m.id} disabled={!cohereConfigured && selectedModel !== m.id}>
+                      {m.name}
+                      {cohereConfigured ? '' : ' (key required)'}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label={openrouterConfigured ? 'OpenRouter' : 'OpenRouter (Add OPENROUTER_API_KEY in Secrets)'}>
+                  {(catalogModels.filter((m) => m.provider === 'openrouter').length > 0
+                    ? catalogModels.filter((m) => m.provider === 'openrouter')
+                    : [
+                        { id: 'meta-llama/llama-3.3-70b-instruct', name: 'Llama 3.3 70B Instruct' },
+                        { id: 'qwen/qwen-2.5-coder-32b-instruct', name: 'Qwen 2.5 Coder 32B' },
+                        { id: 'google/gemma-3-27b-it', name: 'Gemma 3 27B' },
+                      ]
+                  ).map((m) => (
+                    <option key={m.id} value={m.id} disabled={!openrouterConfigured && selectedModel !== m.id}>
+                      {m.name}
+                      {openrouterConfigured ? '' : ' (key required)'}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label={groqConfigured ? 'Groq' : 'Groq (Add GROQ_API_KEY in Secrets)'}>
+                  {(catalogModels.filter((m) => m.provider === 'groq').length > 0
+                    ? catalogModels.filter((m) => m.provider === 'groq')
+                    : [{ id: 'openai/gpt-oss-20b', name: 'GPT-OSS 20B (Groq)' }]
+                  ).map((m) => (
+                    <option key={m.id} value={m.id} disabled={!groqConfigured && selectedModel !== m.id}>
+                      {m.name}
+                      {groqConfigured ? '' : ' (key required)'}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label={ollamaConfigured ? 'Ollama Cloud' : 'Ollama Cloud (Add OLLAMA_API_KEY in Secrets)'}>
+                  {(catalogModels.filter((m) => m.provider === 'ollama-cloud').length > 0
+                    ? catalogModels.filter((m) => m.provider === 'ollama-cloud')
+                    : [
+                        { id: 'gemma4:31b', name: 'Gemma 4 31B (Ollama Cloud)' },
+                        { id: 'kimi-k2.6', name: 'Kimi K2.6 (Ollama Cloud)' },
+                        { id: 'glm-5.3', name: 'GLM 5.3 (Ollama Cloud)' },
+                        { id: 'nemotron-3-super', name: 'Nemotron 3 Super (Ollama Cloud)' },
+                      ]
+                  ).map((m) => (
+                    <option key={m.id} value={m.id} disabled={!ollamaConfigured && selectedModel !== m.id}>
+                      {m.name}
+                      {ollamaConfigured ? '' : ' (key required)'}
+                    </option>
+                  ))}
+                </optgroup>
+              </select>
+
+              {showThinkingControl && (
+                <select
+                  value={thinkingLevel}
+                  onChange={(e) => setThinkingLevel(e.target.value as 'high' | 'medium' | 'low' | 'minimal')}
+                  aria-label="Select reasoning depth"
+                  className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-[#7C5CFF] focus:outline-none dark:border-white/[0.08] dark:bg-[#1A172B] dark:text-slate-200"
+                >
+                  <option value="high">High thinking</option>
+                  <option value="medium">Medium thinking</option>
+                  <option value="low">Low thinking</option>
+                  {isGeminiSelected && <option value="minimal">Minimal thinking</option>}
+                </select>
+              )}
+
+              {projects.length > 0 && !activeConversation && (
+                <select
+                  value={activeProjectId ?? ''}
+                  onChange={(e) => setActiveProjectId(e.target.value ? Number(e.target.value) : null)}
+                  aria-label="Select project context"
+                  className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-[#7C5CFF] focus:outline-none dark:border-white/[0.08] dark:bg-[#1A172B] dark:text-slate-200"
+                >
+                  <option value="">No project</option>
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {isGeminiSelected && (
+                <button
+                  type="button"
+                  onClick={() => setUseWebSearch(!useWebSearch)}
+                  className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    useWebSearch
+                      ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                      : 'border-slate-200 text-slate-600 hover:bg-slate-100 dark:border-white/[0.08] dark:text-slate-400 dark:hover:bg-white/[0.06]'
+                  }`}
+                >
+                  <Globe className="h-3.5 w-3.5" />
+                  <span>Web</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setUseMemory(!useMemory)}
+                className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  useMemory
+                    ? 'border-[#7C5CFF]/60 bg-[#7C5CFF]/15 text-[#6D28D9] dark:text-[#C4B5FD]'
+                    : 'border-slate-200 text-slate-600 hover:bg-slate-100 dark:border-white/[0.08] dark:text-slate-400 dark:hover:bg-white/[0.06]'
+                }`}
+              >
+                <Brain className="h-3.5 w-3.5" />
+                <span>Memory</span>
+              </button>
+            </div>
+
+            <div className="flex items-end gap-2 px-1">
+              <textarea
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    sendMessage();
+                  }
+                }}
+                rows={1}
+                placeholder="Message ByteAI..."
+                className="max-h-40 min-h-[40px] flex-1 resize-none bg-transparent px-2.5 py-2 text-sm text-slate-900 placeholder-slate-400 focus:outline-none dark:text-slate-100 dark:placeholder-slate-500"
+              />
+              {streaming ? (
+                <button
+                  type="button"
+                  onClick={stopGeneration}
+                  aria-label="Stop generation"
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-rose-600 text-white transition-colors hover:bg-rose-700"
+                >
+                  <Square className="h-4 w-4" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => sendMessage()}
+                  disabled={!input.trim()}
+                  aria-label="Send message"
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#7C5CFF] to-[#936BFF] text-white shadow-lg shadow-[#7C5CFF]/30 transition-all hover:brightness-110 disabled:opacity-40"
+                >
+                  <Send className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+          </div>
+          <p className="mt-2 text-center text-[11px] text-slate-500 dark:text-slate-500">
+            {activeProviderLabel} · {selectedModel}
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}
