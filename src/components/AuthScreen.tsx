@@ -12,7 +12,15 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import { sendPasswordResetEmail } from 'firebase/auth';
-import { auth, signInWithGoogle, setLocalSessionToken } from '../lib/firebase.ts';
+import {
+  auth,
+  formatFirebaseAuthError,
+  getFirebaseErrorCode,
+  isEmbeddedWebView,
+  setLocalSessionToken,
+  signInWithGoogle,
+  signInWithGoogleRedirect,
+} from '../lib/firebase.ts';
 import { useAppStore } from '../store/useAppStore.ts';
 import type { UserProfile } from '../types/app.ts';
 
@@ -20,17 +28,25 @@ type AuthMode = 'login' | 'register' | 'forgot' | 'reset';
 
 interface AuthScreenProps {
   onLocalAuthSuccess: (user: UserProfile) => void;
+  initialError?: string | null;
 }
 
-export function AuthScreen({ onLocalAuthSuccess }: AuthScreenProps) {
+export function AuthScreen({ onLocalAuthSuccess, initialError = null }: AuthScreenProps) {
   const { theme, toggleTheme } = useAppStore();
   const resetTokenFromUrl = new URLSearchParams(window.location.search).get('resetToken');
 
   const [mode, setMode] = useState<AuthMode>(resetTokenFromUrl ? 'reset' : 'login');
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [showRedirectFallback, setShowRedirectFallback] = useState(false);
+  const [error, setError] = useState<string | null>(initialError);
   const [notice, setNotice] = useState<string | null>(null);
+
+  React.useEffect(() => {
+    if (initialError) {
+      setError(initialError);
+    }
+  }, [initialError]);
 
   const [loginIdentifier, setLoginIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
@@ -56,17 +72,33 @@ export function AuthScreen({ onLocalAuthSuccess }: AuthScreenProps) {
   const handleGoogleSignIn = async () => {
     setError(null);
     setNotice(null);
+    setShowRedirectFallback(false);
     setGoogleLoading(true);
     try {
-      await signInWithGoogle();
+      const result = await signInWithGoogle();
+      if (result.redirected) {
+        setNotice('Redirecting to Google sign-in…');
+      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to complete sign-in.';
-      setError(
-        msg.includes('popup-closed')
-          ? 'Sign-in window was closed before completing.'
-          : 'Google sign-in could not be completed. Please try again.',
-      );
+      const code = getFirebaseErrorCode(err);
+      setError(formatFirebaseAuthError(err));
+      if (!isEmbeddedWebView() && code !== 'auth/unauthorized-domain' && code !== 'auth/operation-not-allowed') {
+        setShowRedirectFallback(true);
+      }
     } finally {
+      setGoogleLoading(false);
+    }
+  };
+
+  const handleGoogleRedirectSignIn = async () => {
+    setError(null);
+    setNotice('Redirecting to Google sign-in…');
+    setGoogleLoading(true);
+    try {
+      await signInWithGoogleRedirect();
+    } catch (err) {
+      setNotice(null);
+      setError(formatFirebaseAuthError(err));
       setGoogleLoading(false);
     }
   };
@@ -340,9 +372,19 @@ export function AuthScreen({ onLocalAuthSuccess }: AuthScreenProps) {
         {error && (
           <div
             role="alert"
-            className="mt-5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
+            className="mt-5 space-y-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
           >
-            {error}
+            <p className="break-words">{error}</p>
+            {showRedirectFallback && (
+              <button
+                type="button"
+                onClick={handleGoogleRedirectSignIn}
+                disabled={googleLoading}
+                className="inline-flex items-center font-semibold text-[#7C5CFF] underline underline-offset-2 hover:brightness-110 disabled:opacity-60 dark:text-[#A78BFA]"
+              >
+                Try redirect sign-in
+              </button>
+            )}
           </div>
         )}
 

@@ -1,6 +1,13 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { auth, authFetch, firebaseInitError, onLocalSessionChange } from './lib/firebase.ts';
+import {
+  auth,
+  authFetch,
+  firebaseInitError,
+  formatFirebaseAuthError,
+  onLocalSessionChange,
+  resolveGoogleRedirectResult,
+} from './lib/firebase.ts';
 import { useAppStore } from './store/useAppStore.ts';
 import { AuthScreen } from './components/AuthScreen.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
@@ -88,6 +95,8 @@ export default function App() {
   } = useAppStore();
 
   const [authReady, setAuthReady] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [localSessionActive, setLocalSessionActive] = useState(false);
   const [conversations, setConversations] = useState<Conversation[]>([]);
@@ -107,9 +116,10 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
+    let cancelled = false;
     let settled = false;
     const finishReady = () => {
-      if (!settled) {
+      if (!settled && !cancelled) {
         settled = true;
         setAuthReady(true);
       }
@@ -117,32 +127,50 @@ export default function App() {
 
     const unsubLocal = onLocalSessionChange((active) => {
       setLocalSessionActive(active);
-      if (active) finishReady();
+      if (active) {
+        setAuthError(null);
+        finishReady();
+      }
     });
 
     if (!auth) {
       finishReady();
       return () => {
+        cancelled = true;
         unsubLocal();
       };
     }
 
-    const timeoutId = window.setTimeout(finishReady, 4000);
+    const timeoutId = window.setTimeout(finishReady, 5000);
+
+    void resolveGoogleRedirectResult().then(({ user, error }) => {
+      if (cancelled) return;
+      if (user) {
+        setFirebaseUser(user);
+        setAuthError(null);
+      } else if (error) {
+        setAuthError(error);
+      }
+    });
+
     const unsub = onAuthStateChanged(
       auth,
       (u) => {
         setFirebaseUser(u);
+        if (u) setAuthError(null);
         window.clearTimeout(timeoutId);
         finishReady();
       },
       (err) => {
         console.error('Firebase auth state error:', err);
+        setAuthError(formatFirebaseAuthError(err));
         window.clearTimeout(timeoutId);
         finishReady();
       },
     );
 
     return () => {
+      cancelled = true;
       window.clearTimeout(timeoutId);
       unsub();
       unsubLocal();
@@ -166,6 +194,12 @@ export default function App() {
       if (meData.user?.defaultThinkingLevel) {
         setThinkingLevel(meData.user.defaultThinkingLevel);
       }
+      setBootstrapError(null);
+    } else {
+      const body = await meRes.json().catch(() => ({}));
+      setBootstrapError(
+        (body as { error?: string }).error || `Account sync failed (HTTP ${meRes.status}).`,
+      );
     }
     if (convRes.ok) setConversations((await convRes.json()).conversations ?? []);
     if (docRes.ok) setDocuments((await docRes.json()).documents ?? []);
@@ -189,8 +223,12 @@ export default function App() {
 
   useEffect(() => {
     if (isAuthenticated) {
-      loadBootstrapData().catch((e) => console.error('Initial data load failed:', e));
+      loadBootstrapData().catch((e) => {
+        console.error('Initial data load failed:', e);
+        setBootstrapError(e instanceof Error ? e.message : 'Unable to load your workspace data.');
+      });
     } else {
+      setBootstrapError(null);
       setUserProfile(null);
       setConversations([]);
       setMessages([]);
@@ -256,7 +294,9 @@ export default function App() {
           </div>
         )}
         <AuthScreen
+          initialError={authError}
           onLocalAuthSuccess={(user) => {
+            setAuthError(null);
             setUserProfile(user);
             if (user.defaultModel) setSelectedModel(user.defaultModel);
             if (user.defaultThinkingLevel) {
@@ -291,6 +331,21 @@ export default function App() {
         )}
 
         <main className="flex-1 overflow-y-auto">
+          {bootstrapError && (
+            <div
+              role="alert"
+              className="mx-4 mt-4 flex items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-950/60 px-4 py-3 text-xs text-rose-100"
+            >
+              <span>{bootstrapError}</span>
+              <button
+                type="button"
+                onClick={() => void loadBootstrapData().catch((e) => setBootstrapError(e instanceof Error ? e.message : 'Retry failed.'))}
+                className="shrink-0 rounded-lg bg-rose-500/25 px-3 py-1 font-semibold hover:bg-rose-500/40"
+              >
+                Retry
+              </button>
+            </div>
+          )}
           {activeSection === 'overview' && (
             <OverviewView
               conversations={conversations}
