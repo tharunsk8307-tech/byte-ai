@@ -168,8 +168,12 @@ export function OverviewView({
                 </div>
 
                 {/* Glowing tilted center tile */}
-                <div className="byte-violet-glow flex h-28 w-28 rotate-[10deg] items-center justify-center rounded-[26px] bg-gradient-to-br from-[#9D7BFF] via-[#7C5CFF] to-[#6344E8]">
-                  <Sparkles className="h-12 w-12 -rotate-[10deg] text-white" strokeWidth={1.75} />
+                <div className="byte-violet-glow flex h-28 w-28 rotate-[8deg] items-center justify-center overflow-hidden rounded-[26px] bg-white p-2 ring-1 ring-white/30">
+                  <img
+                    src="/assets/aistudio/ByteAI_logo_square_b63c8d34.png"
+                    alt="ByteAI logo"
+                    className="h-full w-full -rotate-[8deg] object-contain"
+                  />
                 </div>
               </div>
             </div>

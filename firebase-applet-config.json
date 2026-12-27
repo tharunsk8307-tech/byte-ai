@@ -3,6 +3,7 @@
   "appId": "1:260157544299:web:092b044207c41d72039e2e",
   "apiKey": "AIzaSyCaGOmjFtYxs2XDqyYw-r-2F9o7F2cMwDw",
   "authDomain": "zinc-cipher-4smzh.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-byte-28a7af05-f278-40a4-a896-fe4c929fefe9",
   "storageBucket": "zinc-cipher-4smzh.firebasestorage.app",
   "messagingSenderId": "260157544299",
   "measurementId": "",

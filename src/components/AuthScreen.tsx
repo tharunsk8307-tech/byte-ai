@@ -244,8 +244,12 @@ export function AuthScreen({ onLocalAuthSuccess }: AuthScreenProps) {
       {/* Top Bar */}
       <div className="fixed inset-x-0 top-0 flex items-center justify-between px-6 py-5">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-[#9D7BFF] to-[#7C5CFF] text-white shadow-lg shadow-[#7C5CFF]/30">
-            <Sparkles className="h-4 w-4" />
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-white p-0.5 shadow-lg shadow-[#7C5CFF]/25 ring-1 ring-slate-200/80 dark:ring-white/15">
+            <img
+              src="/assets/aistudio/ByteAI_logo_square_b63c8d34.png"
+              alt="ByteAI"
+              className="h-full w-full object-contain"
+            />
           </div>
           <span className="font-display text-lg font-extrabold tracking-tight text-slate-900 dark:text-white">
             ByteAI<span className="text-[#7C5CFF] dark:text-[#A78BFA]">.</span>
@@ -271,13 +275,19 @@ export function AuthScreen({ onLocalAuthSuccess }: AuthScreenProps) {
         className="w-full max-w-[440px] rounded-3xl border border-slate-200 bg-white/95 p-7 shadow-2xl sm:p-9 dark:border-white/[0.08] dark:bg-[#12101F]/95 dark:shadow-black/60"
       >
         <div className="mb-6 flex items-center justify-between">
-          <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-[#7C5CFF]/30 bg-[#7C5CFF]/15 text-[#7C5CFF] shadow-lg shadow-[#7C5CFF]/20 dark:text-[#A78BFA]">
-            {mode === 'forgot' || mode === 'reset' ? (
+          {mode === 'forgot' || mode === 'reset' ? (
+            <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-[#7C5CFF]/30 bg-[#7C5CFF]/15 text-[#7C5CFF] shadow-lg shadow-[#7C5CFF]/20 dark:text-[#A78BFA]">
               <ShieldCheck className="h-6 w-6" />
-            ) : (
-              <Sparkles className="h-6 w-6" />
-            )}
-          </div>
+            </div>
+          ) : (
+            <div className="flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-2xl bg-white p-1 shadow-xl shadow-[#7C5CFF]/25 ring-1 ring-slate-200/80 dark:ring-white/20">
+              <img
+                src="/assets/aistudio/ByteAI_logo_square_b63c8d34.png"
+                alt="ByteAI logo"
+                className="h-full w-full object-contain"
+              />
+            </div>
+          )}
 
           {(mode === 'login' || mode === 'register') && (
             <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-1 dark:border-white/[0.07] dark:bg-[#0B0914]">

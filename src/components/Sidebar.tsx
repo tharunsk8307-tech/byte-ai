@@ -121,8 +121,12 @@ export function Sidebar({
           onClick={() => setActiveSection('overview')}
           className="flex items-center gap-2.5 text-left"
         >
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-[#9D7BFF] to-[#7C5CFF] text-white shadow-lg shadow-[#7C5CFF]/30">
-            <Sparkles className="h-4.5 w-4.5" />
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-white p-0.5 shadow-lg shadow-[#7C5CFF]/25 ring-1 ring-slate-200/80 dark:ring-white/15">
+            <img
+              src="/assets/aistudio/ByteAI_logo_square_b63c8d34.png"
+              alt="ByteAI"
+              className="h-full w-full object-contain"
+            />
           </div>
           <span className="font-display text-xl font-extrabold tracking-tight text-slate-900 dark:text-white">
             ByteAI<span className="text-[#7C5CFF] dark:text-[#A78BFA]">.</span>
