@@ -54,8 +54,8 @@ import java.io.FileOutputStream
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        private const val HOME_URL = "https://byte-ai.ai.studio/"
-        private const val ALLOWED_HOST = "byte-ai.ai.studio"
+        private const val HOME_URL = "https://byte-stud.ai.studio/"
+        private const val ALLOWED_HOST = "byte-stud.ai.studio"
         private const val MAX_SPLASH_MS = 1800L
         private const val MAX_DATA_DOWNLOAD_BYTES = 25 * 1024 * 1024
         private val EXTERNAL_SCHEMES = setOf("http", "https", "mailto", "tel", "sms")
