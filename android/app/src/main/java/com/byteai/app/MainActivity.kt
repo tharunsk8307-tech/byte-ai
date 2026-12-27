@@ -25,6 +25,7 @@ import android.provider.MediaStore
 import android.util.Base64
 import android.view.View
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.MimeTypeMap
 import android.webkit.PermissionRequest
 import android.webkit.URLUtil
@@ -47,15 +48,32 @@ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.credentials.ClearCredentialStateRequest
+import androidx.credentials.CredentialManager
+import androidx.credentials.CustomCredential
+import androidx.credentials.GetCredentialRequest
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.GetCredentialProviderConfigurationException
+import androidx.credentials.exceptions.GetCredentialUnsupportedException
+import androidx.credentials.exceptions.NoCredentialException
+import androidx.lifecycle.lifecycleScope
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import com.google.android.libraries.identity.googleid.GoogleIdTokenParsingException
 import com.google.android.material.button.MaterialButton
 import java.io.File
 import java.io.FileOutputStream
+import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val HOME_URL = "https://byte-stud.ai.studio/"
         private const val ALLOWED_HOST = "byte-stud.ai.studio"
+        private const val JS_BRIDGE_NAME = "ByteAIAndroid"
         private const val MAX_SPLASH_MS = 1800L
         private const val MAX_DATA_DOWNLOAD_BYTES = 25 * 1024 * 1024
         private val EXTERNAL_SCHEMES = setOf("http", "https", "mailto", "tel", "sms")
@@ -77,6 +95,8 @@ class MainActivity : AppCompatActivity() {
 
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallbackRegistered = false
+    private lateinit var credentialManager: CredentialManager
+    private var isGoogleSignInInProgress = false
 
     private data class PendingDownload(
         val url: String,
@@ -181,6 +201,7 @@ class MainActivity : AppCompatActivity() {
             windowInsets
         }
 
+        credentialManager = CredentialManager.create(this)
         mainHandler.postDelayed({ keepSplashOnScreen = false }, MAX_SPLASH_MS)
 
         setupWebView()
@@ -224,6 +245,8 @@ class MainActivity : AppCompatActivity() {
                 safeBrowsingEnabled = true
             }
         }
+
+        webView.addJavascriptInterface(ByteAIAndroidBridge(), JS_BRIDGE_NAME)
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
@@ -619,6 +642,181 @@ class MainActivity : AppCompatActivity() {
         webView.saveState(outState)
     }
 
+    private inner class ByteAIAndroidBridge {
+        @JavascriptInterface
+        fun signInWithGoogle() {
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                val currentUri = webView.url?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                if (!isAllowedOrigin(currentUri)) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        R.string.google_signin_origin_blocked,
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@post
+                }
+                startNativeGoogleSignIn()
+            }
+        }
+
+        @JavascriptInterface
+        fun signOut() {
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                val currentUri = webView.url?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                if (!isAllowedOrigin(currentUri)) return@post
+                lifecycleScope.launch {
+                    runCatching {
+                        credentialManager.clearCredentialState(ClearCredentialStateRequest())
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startNativeGoogleSignIn() {
+        if (isGoogleSignInInProgress) return
+        val webClientId = getString(R.string.default_web_client_id).trim()
+        if (webClientId.isEmpty()) {
+            deliverGoogleSignInError(
+                message = getString(R.string.google_signin_unavailable),
+                code = "native/missing-client-id",
+                showToast = true
+            )
+            return
+        }
+
+        isGoogleSignInInProgress = true
+        lifecycleScope.launch {
+            try {
+                val idToken = requestGoogleIdToken(webClientId)
+                deliverGoogleSignInSuccess(idToken)
+            } catch (_: GetCredentialCancellationException) {
+                deliverGoogleSignInError(
+                    message = getString(R.string.google_signin_cancelled),
+                    code = "native/cancelled",
+                    showToast = false
+                )
+            } catch (_: NoCredentialException) {
+                deliverGoogleSignInError(
+                    message = getString(R.string.google_signin_no_account),
+                    code = "native/no-credential",
+                    showToast = true
+                )
+            } catch (e: GetCredentialUnsupportedException) {
+                deliverGoogleSignInError(
+                    message = e.message ?: getString(R.string.google_signin_unavailable),
+                    code = "native/unsupported",
+                    showToast = true
+                )
+            } catch (e: GetCredentialProviderConfigurationException) {
+                deliverGoogleSignInError(
+                    message = e.message ?: getString(R.string.google_signin_unavailable),
+                    code = "native/provider-error",
+                    showToast = true
+                )
+            } catch (e: GoogleIdTokenParsingException) {
+                deliverGoogleSignInError(
+                    message = getString(R.string.google_signin_failed, e.message ?: "Invalid token"),
+                    code = "native/token-parse-error",
+                    showToast = true
+                )
+            } catch (e: GetCredentialException) {
+                val detail = e.errorMessage?.toString() ?: e.message ?: "Unknown credential error"
+                deliverGoogleSignInError(
+                    message = getString(R.string.google_signin_failed, detail),
+                    code = "native/credential-error",
+                    showToast = true
+                )
+            } catch (e: Exception) {
+                val detail = e.message ?: "Unexpected error"
+                deliverGoogleSignInError(
+                    message = getString(R.string.google_signin_failed, detail),
+                    code = "native/error",
+                    showToast = true
+                )
+            } finally {
+                isGoogleSignInInProgress = false
+            }
+        }
+    }
+
+    private suspend fun requestGoogleIdToken(webClientId: String): String {
+        val signInWithGoogleOption = GetSignInWithGoogleOption.Builder(webClientId).build()
+        val primaryRequest = GetCredentialRequest.Builder()
+            .addCredentialOption(signInWithGoogleOption)
+            .build()
+
+        val result = try {
+            credentialManager.getCredential(
+                request = primaryRequest,
+                context = this@MainActivity
+            )
+        } catch (primaryError: GetCredentialException) {
+            if (primaryError is GetCredentialCancellationException) {
+                throw primaryError
+            }
+            if (primaryError is GetCredentialUnsupportedException ||
+                primaryError is NoCredentialException
+            ) {
+                val googleIdOption = GetGoogleIdOption.Builder()
+                    .setFilterByAuthorizedAccounts(false)
+                    .setServerClientId(webClientId)
+                    .setAutoSelectEnabled(false)
+                    .build()
+                val fallbackRequest = GetCredentialRequest.Builder()
+                    .addCredentialOption(googleIdOption)
+                    .build()
+                credentialManager.getCredential(
+                    request = fallbackRequest,
+                    context = this@MainActivity
+                )
+            } else {
+                throw primaryError
+            }
+        }
+
+        val credential = result.credential
+        if (credential is CustomCredential &&
+            credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+        ) {
+            return GoogleIdTokenCredential.createFrom(credential.data).idToken
+        }
+        throw IllegalStateException("Unexpected credential type: ${credential.type}")
+    }
+
+    private fun deliverGoogleSignInSuccess(idToken: String) {
+        if (isFinishing || isDestroyed) return
+        val currentUri = webView.url?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        if (!isAllowedOrigin(currentUri)) {
+            Toast.makeText(this, R.string.google_signin_origin_blocked, Toast.LENGTH_LONG).show()
+            return
+        }
+        val payload = JSONObject().put("idToken", idToken).toString()
+        webView.evaluateJavascript(
+            "window.__byteAINativeGoogleResult && window.__byteAINativeGoogleResult($payload);",
+            null
+        )
+    }
+
+    private fun deliverGoogleSignInError(message: String, code: String, showToast: Boolean) {
+        if (isFinishing || isDestroyed) return
+        if (showToast) {
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        }
+        val currentUri = webView.url?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        if (!isAllowedOrigin(currentUri)) return
+        val payload = JSONObject()
+            .put("error", message)
+            .put("code", code)
+            .toString()
+        webView.evaluateJavascript(
+            "window.__byteAINativeGoogleResult && window.__byteAINativeGoogleResult($payload);",
+            null
+        )
+    }
+
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
         if (networkCallbackRegistered) {
@@ -634,6 +832,7 @@ class MainActivity : AppCompatActivity() {
         filePathCallback?.onReceiveValue(null)
         filePathCallback = null
 
+        webView.removeJavascriptInterface(JS_BRIDGE_NAME)
         webView.stopLoading()
         (webView.parent as? android.view.ViewGroup)?.removeView(webView)
         webView.destroy()

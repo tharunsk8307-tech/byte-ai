@@ -9,6 +9,7 @@ import {
   indexedDBLocalPersistence,
   inMemoryPersistence,
   initializeAuth,
+  signInWithCredential,
   signInWithPopup,
   signInWithRedirect,
   signOut,
@@ -16,6 +17,24 @@ import {
   type User,
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
+
+export interface NativeGoogleResult {
+  idToken?: string;
+  error?: string;
+  code?: string;
+}
+
+interface ByteAIAndroidBridge {
+  signInWithGoogle: () => void;
+  signOut?: () => void;
+}
+
+declare global {
+  interface Window {
+    ByteAIAndroid?: ByteAIAndroidBridge;
+    __byteAINativeGoogleResult?: (result: NativeGoogleResult) => void;
+  }
+}
 
 const REDIRECT_FLAG_KEY = 'byte-google-redirect-pending';
 
@@ -80,6 +99,13 @@ function wasRedirectPending(): boolean {
   }
 }
 
+export function hasNativeGoogleBridge(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.ByteAIAndroid?.signInWithGoogle === 'function'
+  );
+}
+
 export function isEmbeddedWebView(): boolean {
   if (typeof navigator === 'undefined') return false;
   const ua = navigator.userAgent || '';
@@ -117,6 +143,8 @@ export function formatFirebaseAuthError(err: unknown): string {
     case 'auth/invalid-api-key':
     case 'auth/app-not-authorized':
       return `Firebase app configuration error (${code}). Check your Firebase project settings.`;
+    case 'native/cancelled':
+      return 'Google sign-in was cancelled.';
     default:
       return code ? `${rawMessage} (${code})` : rawMessage;
   }
@@ -135,9 +163,90 @@ export async function signInWithGoogleRedirect(): Promise<void> {
   }
 }
 
+let pendingNativeReject: ((err: Error) => void) | null = null;
+let pendingNativeTimeout: number | null = null;
+
+function clearPendingNativeGoogleSignIn(): void {
+  if (pendingNativeTimeout !== null) {
+    window.clearTimeout(pendingNativeTimeout);
+    pendingNativeTimeout = null;
+  }
+  pendingNativeReject = null;
+  if (typeof window !== 'undefined' && window.__byteAINativeGoogleResult) {
+    delete window.__byteAINativeGoogleResult;
+  }
+}
+
+export function signInWithNativeGoogleBridge(): Promise<User> {
+  if (!auth) {
+    return Promise.reject(new Error(firebaseInitError || 'Google sign-in is unavailable.'));
+  }
+  if (!hasNativeGoogleBridge()) {
+    return Promise.reject(new Error('Native Android Google Sign-In bridge is unavailable.'));
+  }
+
+  if (pendingNativeReject) {
+    pendingNativeReject(Object.assign(new Error('Google sign-in was interrupted by a new attempt.'), { code: 'native/cancelled' }));
+    clearPendingNativeGoogleSignIn();
+  }
+
+  const firebaseAuth = auth;
+
+  return new Promise<User>((resolve, reject) => {
+    let settled = false;
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearPendingNativeGoogleSignIn();
+      reject(err);
+    };
+
+    pendingNativeReject = finishReject;
+    pendingNativeTimeout = window.setTimeout(() => {
+      finishReject(
+        Object.assign(new Error('Google sign-in timed out. Please try again.'), {
+          code: 'native/timeout',
+        }),
+      );
+    }, 120_000);
+
+    window.__byteAINativeGoogleResult = (result: NativeGoogleResult) => {
+      if (settled) return;
+      if (!result || result.error || !result.idToken) {
+        const message = result?.error || 'Google sign-in did not return an ID token.';
+        const err = Object.assign(new Error(message), result?.code ? { code: result.code } : {});
+        finishReject(err);
+        return;
+      }
+
+      const credential = GoogleAuthProvider.credential(result.idToken);
+      signInWithCredential(firebaseAuth, credential)
+        .then((userCredential) => {
+          if (settled) return;
+          settled = true;
+          clearPendingNativeGoogleSignIn();
+          resolve(userCredential.user);
+        })
+        .catch((err) => {
+          finishReject(err instanceof Error ? err : new Error(formatFirebaseAuthError(err)));
+        });
+    };
+
+    try {
+      window.ByteAIAndroid!.signInWithGoogle();
+    } catch (err) {
+      finishReject(err instanceof Error ? err : new Error('Failed to start native Google Sign-In.'));
+    }
+  });
+}
+
 export async function signInWithGoogle(): Promise<{ redirected: boolean }> {
   if (!auth) {
     throw new Error(firebaseInitError || 'Google sign-in is unavailable on this browser.');
+  }
+  if (hasNativeGoogleBridge()) {
+    await signInWithNativeGoogleBridge();
+    return { redirected: false };
   }
   if (isEmbeddedWebView()) {
     throw new Error(
@@ -166,6 +275,9 @@ export async function resolveGoogleRedirectResult(): Promise<{
   error: string | null;
 }> {
   if (!auth) return { user: null, error: null };
+  if (hasNativeGoogleBridge()) {
+    return { user: auth.currentUser ?? null, error: null };
+  }
   const hadPending = wasRedirectPending();
   try {
     const result = await getRedirectResult(auth, browserPopupRedirectResolver);
@@ -215,6 +327,11 @@ export function onLocalSessionChange(cb: (active: boolean) => void): () => void 
 
 export const logOut = async () => {
   setLocalSessionToken(null);
+  try {
+    window.ByteAIAndroid?.signOut?.();
+  } catch {
+    // Ignore bridge errors on logout
+  }
   if (auth) {
     await signOut(auth).catch(() => {});
   }

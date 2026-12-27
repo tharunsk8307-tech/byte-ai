@@ -11,8 +11,22 @@ android {
         applicationId = "com.byteai.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 2
+        versionCode = 6
         versionName = "1.0.0"
+    }
+
+    val byteaiKeystore = rootProject.file("../byteai.keystore").takeIf { it.exists() }
+        ?: rootProject.file("byteai.keystore").takeIf { it.exists() }
+
+    signingConfigs {
+        if (byteaiKeystore != null) {
+            create("byteai") {
+                storeFile = byteaiKeystore
+                storePassword = "android"
+                keyAlias = "byteai"
+                keyPassword = "android"
+            }
+        }
     }
 
     buildTypes {
@@ -22,10 +36,16 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (byteaiKeystore != null) {
+                signingConfig = signingConfigs.getByName("byteai")
+            }
         }
         debug {
             applicationIdSuffix = ""
             isDebuggable = true
+            if (byteaiKeystore != null) {
+                signingConfig = signingConfigs.getByName("byteai")
+            }
         }
     }
 
@@ -50,4 +70,8 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.9.3")
     implementation("androidx.constraintlayout:constraintlayout:2.2.0")
     implementation("androidx.core:core-splashscreen:1.0.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.credentials:credentials:1.3.0")
+    implementation("androidx.credentials:credentials-play-services-auth:1.3.0")
+    implementation("com.google.android.libraries.identity.googleid:googleid:1.1.1")
 }

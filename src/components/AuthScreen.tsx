@@ -16,6 +16,7 @@ import {
   auth,
   formatFirebaseAuthError,
   getFirebaseErrorCode,
+  hasNativeGoogleBridge,
   isEmbeddedWebView,
   setLocalSessionToken,
   signInWithGoogle,
@@ -82,7 +83,12 @@ export function AuthScreen({ onLocalAuthSuccess, initialError = null }: AuthScre
     } catch (err) {
       const code = getFirebaseErrorCode(err);
       setError(formatFirebaseAuthError(err));
-      if (!isEmbeddedWebView() && code !== 'auth/unauthorized-domain' && code !== 'auth/operation-not-allowed') {
+      if (
+        !hasNativeGoogleBridge() &&
+        !isEmbeddedWebView() &&
+        code !== 'auth/unauthorized-domain' &&
+        code !== 'auth/operation-not-allowed'
+      ) {
         setShowRedirectFallback(true);
       }
     } finally {

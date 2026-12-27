@@ -11,4 +11,10 @@
     <string name="download_unsupported">This download type is not supported.</string>
     <string name="external_link_error">No app found to open this link.</string>
     <string name="file_picker_error">No file picker app found on this device.</string>
+    <string name="default_web_client_id" translatable="false">260157544299-gjvqnn2qu9ov2m6vbemd7o8rep3btqt2.apps.googleusercontent.com</string>
+    <string name="google_signin_cancelled">Google sign-in was cancelled.</string>
+    <string name="google_signin_no_account">No Google account found on this device. Add a Google account in Settings and try again.</string>
+    <string name="google_signin_unavailable">Google Sign-In is unavailable on this device. Update Google Play services or use email/password login.</string>
+    <string name="google_signin_origin_blocked">Native Google Sign-In is only allowed on byte-stud.ai.studio.</string>
+    <string name="google_signin_failed">Google Sign-In failed: %1$s</string>
 </resources>

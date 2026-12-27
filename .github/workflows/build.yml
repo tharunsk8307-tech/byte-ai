@@ -31,12 +31,32 @@ jobs:
         with:
           gradle-version: '8.11.1'
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
+      - name: Check signing keystore
+        id: keystore
+        run: |
+          if [ -f "../byteai.keystore" ] || [ -f "byteai.keystore" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "Found byteai.keystore — building signed release APK."
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::byteai.keystore not found in repo root. Falling back to debug APK."
+          fi
+
+      - name: Build signed APK
+        run: |
+          if [ "${{ steps.keystore.outputs.present }}" = "true" ]; then
+            gradle assembleRelease --stacktrace
+            APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          else
+            gradle assembleDebug --stacktrace
+            APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          fi
+          echo "APK_PATH=android/${APK_PATH}" >> "$GITHUB_ENV"
+          keytool -printcert -jarfile "$APK_PATH" | grep -E "SHA1:|SHA256:" || true
 
       - name: Upload ByteAI-apk artifact
         uses: actions/upload-artifact@v4
         with:
           name: ByteAI-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ env.APK_PATH }}
           if-no-files-found: error
