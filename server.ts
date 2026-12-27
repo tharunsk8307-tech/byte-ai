@@ -101,8 +101,25 @@ async function bootstrap() {
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir));
+      app.use(
+        express.static(distDir, {
+          index: false,
+          maxAge: '7d',
+          setHeaders: (res, filePath) => {
+            if (filePath.endsWith('index.html')) {
+              res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            }
+          },
+        }),
+      );
+      app.use('/api', (_req, res) => {
+        res.status(404).json({ error: 'API route not found.' });
+      });
+      app.use('/assets', (_req, res) => {
+        res.status(404).type('text/plain').send('Asset not found');
+      });
       app.get('*', (_req, res) => {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         res.sendFile(path.join(distDir, 'index.html'));
       });
     }

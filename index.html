@@ -16,8 +16,71 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
   </head>
-  <body class="bg-slate-50 text-slate-900 dark:bg-[#090D16] dark:text-slate-100 antialiased">
+  <body class="bg-[#090D16] text-slate-100 antialiased">
     <div id="root"></div>
+    <noscript>
+      <div style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:#090D16;color:#F8FAFC;font-family:system-ui,-apple-system,sans-serif;text-align:center;">
+        <div>
+          <h1 style="font-size:20px;margin:0 0 8px;">JavaScript Required</h1>
+          <p style="font-size:14px;color:#94A3B8;margin:0;">Please enable JavaScript to use ByteAI.</p>
+        </div>
+      </div>
+    </noscript>
+    <script>
+      (function () {
+        try {
+          var t = window.localStorage.getItem('byte-theme');
+          if (t === 'light') {
+            document.documentElement.classList.remove('dark');
+            document.body.style.backgroundColor = '#F8FAFC';
+            document.body.style.color = '#0F172A';
+          } else {
+            document.documentElement.classList.add('dark');
+          }
+        } catch (e) {
+          document.documentElement.classList.add('dark');
+        }
+
+        function showBootError(msg) {
+          var root = document.getElementById('root');
+          if (!root || root.childElementCount > 0) return;
+          var wrap = document.createElement('div');
+          wrap.style.cssText = 'min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:#090D16;color:#F8FAFC;font-family:system-ui,-apple-system,sans-serif;';
+          var card = document.createElement('div');
+          card.style.cssText = 'width:100%;max-width:420px;border:1px solid rgba(255,255,255,0.12);border-radius:16px;background:#12101F;padding:24px;';
+          var h = document.createElement('h1');
+          h.textContent = 'ByteAI failed to start';
+          h.style.cssText = 'margin:0 0 8px;font-size:18px;font-weight:700;color:#fff;';
+          var p = document.createElement('pre');
+          p.textContent = String(msg || 'Unexpected startup error.');
+          p.style.cssText = 'margin:0 0 16px;padding:12px;border-radius:10px;background:rgba(0,0,0,0.4);color:#FECDD3;font-size:12px;white-space:pre-wrap;word-break:break-word;max-height:160px;overflow:auto;';
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.textContent = 'Reload Page';
+          btn.style.cssText = 'width:100%;border:0;border-radius:12px;background:#7C5CFF;color:#fff;padding:12px 16px;font-size:14px;font-weight:600;';
+          btn.onclick = function () { window.location.reload(); };
+          card.appendChild(h);
+          card.appendChild(p);
+          card.appendChild(btn);
+          wrap.appendChild(card);
+          root.appendChild(wrap);
+        }
+
+        window.addEventListener('error', function (ev) {
+          var target = ev && ev.target;
+          if (target && target.tagName === 'SCRIPT') {
+            showBootError('Failed to load application script: ' + (target.src || 'unknown'));
+            return;
+          }
+          showBootError((ev && ev.message) || (ev && ev.error && ev.error.message));
+        }, true);
+
+        window.addEventListener('unhandledrejection', function (ev) {
+          var reason = ev && ev.reason;
+          showBootError(reason && reason.message ? reason.message : reason);
+        });
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

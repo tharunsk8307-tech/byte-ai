@@ -173,7 +173,7 @@ export function AuthScreen({ onLocalAuthSuccess }: AuthScreenProps) {
         return;
       }
 
-      if (identifier.includes('@')) {
+      if (identifier.includes('@') && auth) {
         await sendPasswordResetEmail(auth, identifier).catch(() => {});
       }
 

@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { auth, authFetch, onLocalSessionChange } from './lib/firebase.ts';
+import { auth, authFetch, firebaseInitError, onLocalSessionChange } from './lib/firebase.ts';
 import { useAppStore } from './store/useAppStore.ts';
 import { AuthScreen } from './components/AuthScreen.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
@@ -107,14 +107,43 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (u) => {
-      setFirebaseUser(u);
-      setAuthReady(true);
-    });
+    let settled = false;
+    const finishReady = () => {
+      if (!settled) {
+        settled = true;
+        setAuthReady(true);
+      }
+    };
+
     const unsubLocal = onLocalSessionChange((active) => {
       setLocalSessionActive(active);
+      if (active) finishReady();
     });
+
+    if (!auth) {
+      finishReady();
+      return () => {
+        unsubLocal();
+      };
+    }
+
+    const timeoutId = window.setTimeout(finishReady, 4000);
+    const unsub = onAuthStateChanged(
+      auth,
+      (u) => {
+        setFirebaseUser(u);
+        window.clearTimeout(timeoutId);
+        finishReady();
+      },
+      (err) => {
+        console.error('Firebase auth state error:', err);
+        window.clearTimeout(timeoutId);
+        finishReady();
+      },
+    );
+
     return () => {
+      window.clearTimeout(timeoutId);
       unsub();
       unsubLocal();
     };
@@ -217,16 +246,26 @@ export default function App() {
 
   if (!isAuthenticated) {
     return (
-      <AuthScreen
-        onLocalAuthSuccess={(user) => {
-          setUserProfile(user);
-          if (user.defaultModel) setSelectedModel(user.defaultModel);
-          if (user.defaultThinkingLevel) {
-            setThinkingLevel(user.defaultThinkingLevel as 'high' | 'medium' | 'low' | 'minimal');
-          }
-          setLocalSessionActive(true);
-        }}
-      />
+      <>
+        {firebaseInitError && (
+          <div
+            role="alert"
+            className="fixed inset-x-4 bottom-4 z-50 mx-auto max-w-md rounded-xl border border-amber-500/40 bg-[#1B160C]/95 px-4 py-3 text-xs text-amber-200 shadow-lg"
+          >
+            Google sign-in is unavailable ({firebaseInitError}). You can still sign in with your username or email and password.
+          </div>
+        )}
+        <AuthScreen
+          onLocalAuthSuccess={(user) => {
+            setUserProfile(user);
+            if (user.defaultModel) setSelectedModel(user.defaultModel);
+            if (user.defaultThinkingLevel) {
+              setThinkingLevel(user.defaultThinkingLevel as 'high' | 'medium' | 'low' | 'minimal');
+            }
+            setLocalSessionActive(true);
+          }}
+        />
+      </>
     );
   }
 

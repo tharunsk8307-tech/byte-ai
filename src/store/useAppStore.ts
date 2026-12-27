@@ -29,27 +29,36 @@ interface AppState {
   setUserProfile: (profile: UserProfile | null) => void;
 }
 
-function getInitialTheme(): 'dark' | 'light' {
+function readStoredTheme(): 'dark' | 'light' {
   if (typeof window === 'undefined') return 'dark';
-  const stored = window.localStorage.getItem('byte-theme');
-  if (stored === 'light' || stored === 'dark') return stored;
+  try {
+    const stored = window.localStorage.getItem('byte-theme');
+    if (stored === 'light' || stored === 'dark') return stored;
+  } catch {
+    // Storage may be blocked in restricted mobile WebViews or private browsing
+  }
   return 'dark';
 }
 
+function writeStoredTheme(theme: 'dark' | 'light'): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem('byte-theme', theme);
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
 export const useAppStore = create<AppState>((set) => ({
-  theme: getInitialTheme(),
+  theme: readStoredTheme(),
   toggleTheme: () =>
     set((s) => {
       const next = s.theme === 'dark' ? 'light' : 'dark';
-      if (typeof window !== 'undefined') {
-        window.localStorage.setItem('byte-theme', next);
-      }
+      writeStoredTheme(next);
       return { theme: next };
     }),
   setTheme: (theme) => {
-    if (typeof window !== 'undefined') {
-      window.localStorage.setItem('byte-theme', theme);
-    }
+    writeStoredTheme(theme);
     set({ theme });
   },
   sidebarOpen: true,
