@@ -136,7 +136,7 @@ export function TopBar({ conversations = [], documents = [], onSelectConversatio
           </button>
 
           {bellOpen && (
-            <div className="absolute right-0 top-11 z-40 w-80 rounded-2xl border border-slate-200 bg-white p-3 shadow-2xl dark:border-white/[0.09] dark:bg-[#141222]">
+            <div className="absolute right-0 top-11 z-40 w-[min(20rem,calc(100vw-2rem))] rounded-2xl border border-slate-200 bg-white p-3 shadow-2xl dark:border-white/[0.09] dark:bg-[#141222]">
               <div className="mb-2 flex items-center justify-between px-1">
                 <span className="font-display text-xs font-bold text-slate-900 dark:text-white">
                   Recent Activity

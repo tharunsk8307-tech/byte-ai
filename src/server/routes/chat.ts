@@ -38,6 +38,7 @@ import {
 import { estimateTokenCount, logAudit, recordUsage } from '../../db/queries.ts';
 import { sanitizeApiError } from '../security.ts';
 import { enforceRateLimitAndQuota } from '../quotas.ts';
+import { RequestTimer } from '../timing.ts';
 
 const router = Router();
 router.use(requireAuth);
@@ -409,6 +410,9 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
     editMessageId,
   } = parsed.data;
 
+  const timer = new RequestTimer('chat/stream');
+  const dbStart = performance.now();
+
   try {
     const [conv] = await db
       .select()
@@ -428,115 +432,113 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
     );
 
     // Handle regenerate or edit by removing subsequent messages
-    if (editMessageId) {
+    const truncateFromId = editMessageId ?? regenerateFromMessageId;
+    if (truncateFromId) {
       const allMsgs = await db
-        .select()
+        .select({ id: messages.id })
         .from(messages)
         .where(eq(messages.conversationId, conversationId))
         .orderBy(asc(messages.createdAt), asc(messages.id));
-      const toDelete = allMsgs.filter((m) => m.id >= editMessageId).map((m) => m.id);
-      if (toDelete.length > 0) {
-        await db.delete(messages).where(inArray(messages.id, toDelete));
-      }
-    } else if (regenerateFromMessageId) {
-      const allMsgs = await db
-        .select()
-        .from(messages)
-        .where(eq(messages.conversationId, conversationId))
-        .orderBy(asc(messages.createdAt), asc(messages.id));
-      const toDelete = allMsgs.filter((m) => m.id >= regenerateFromMessageId).map((m) => m.id);
+      const toDelete = allMsgs.filter((m) => m.id >= truncateFromId).map((m) => m.id);
       if (toDelete.length > 0) {
         await db.delete(messages).where(inArray(messages.id, toDelete));
       }
     }
 
-    // Load existing history before saving current user message
-    const historyRows = await db
-      .select()
-      .from(messages)
-      .where(eq(messages.conversationId, conversationId))
-      .orderBy(asc(messages.createdAt), asc(messages.id))
-      .limit(24);
+    // Parallelize independent context queries before calling the AI model
+    const allowMemory = useMemory !== false && req.dbUser!.memoryEnabled;
+    const hasDocs = Boolean(documentIds && documentIds.length > 0);
 
-    let savedUserMessageId: number | null = null;
-    if (!regenerateFromMessageId) {
-      const [userMsg] = await db
-        .insert(messages)
-        .values({
-          conversationId,
-          userId,
-          role: 'user',
-          content: prompt,
-          model,
-          inputTokens: estimateTokenCount(prompt),
-        })
-        .returning();
-      savedUserMessageId = userMsg.id;
-    }
+    const [historyRows, projectRows, memRows, chunkRows] = await Promise.all([
+      db
+        .select()
+        .from(messages)
+        .where(eq(messages.conversationId, conversationId))
+        .orderBy(asc(messages.createdAt), asc(messages.id))
+        .limit(24),
+      conv.projectId
+        ? db
+            .select()
+            .from(projects)
+            .where(and(eq(projects.id, conv.projectId), eq(projects.userId, userId)))
+            .limit(1)
+        : Promise.resolve([]),
+      allowMemory
+        ? db
+            .select()
+            .from(memories)
+            .where(and(eq(memories.userId, userId), eq(memories.active, true)))
+            .orderBy(desc(memories.updatedAt))
+            .limit(12)
+        : Promise.resolve([]),
+      hasDocs
+        ? db
+            .select({
+              content: documentChunks.content,
+              pageRef: documentChunks.pageRef,
+              embedding: documentChunks.embedding,
+              documentId: documentChunks.documentId,
+              docTitle: documents.title,
+            })
+            .from(documentChunks)
+            .innerJoin(documents, eq(documentChunks.documentId, documents.id))
+            .where(and(eq(documentChunks.userId, userId), inArray(documentChunks.documentId, documentIds!)))
+            .limit(120)
+        : Promise.resolve([]),
+    ]);
 
-    // Update conversation title on first message
     const shouldRetitle =
       conv.title === 'New Conversation' && historyRows.length === 0;
     const autoTitle = shouldRetitle
       ? prompt.replace(/\s+/g, ' ').trim().slice(0, 58) || 'New Conversation'
       : conv.title;
 
-    await db
-      .update(conversations)
-      .set({
-        title: autoTitle,
-        model,
-        thinkingLevel,
-        updatedAt: new Date(),
-      })
-      .where(eq(conversations.id, conversationId));
+    // Run user message insert and conversation metadata update in parallel
+    const [insertedUser] = await Promise.all([
+      !regenerateFromMessageId
+        ? db
+            .insert(messages)
+            .values({
+              conversationId,
+              userId,
+              role: 'user',
+              content: prompt,
+              model,
+              inputTokens: estimateTokenCount(prompt),
+            })
+            .returning()
+        : Promise.resolve([]),
+      db
+        .update(conversations)
+        .set({
+          title: autoTitle,
+          model,
+          thinkingLevel,
+          updatedAt: new Date(),
+        })
+        .where(eq(conversations.id, conversationId)),
+    ]);
+    const savedUserMessageId = insertedUser[0]?.id ?? null;
+    timer.record('db', performance.now() - dbStart);
 
     // Build system instruction with optional Project, Memory, and RAG context
     const systemParts: string[] = [
       'You are ByteAI, an enterprise AI assistant. Give accurate, clear, well-structured answers using clean Markdown.',
     ];
 
-    if (conv.projectId) {
-      const [proj] = await db
-        .select()
-        .from(projects)
-        .where(and(eq(projects.id, conv.projectId), eq(projects.userId, userId)))
-        .limit(1);
-      if (proj?.systemPrompt?.trim()) {
-        systemParts.push(`Project instructions (${proj.name}):\n${proj.systemPrompt.trim()}`);
-      }
+    const proj = projectRows[0];
+    if (proj?.systemPrompt?.trim()) {
+      systemParts.push(`Project instructions (${proj.name}):\n${proj.systemPrompt.trim()}`);
     }
 
-    const allowMemory = useMemory !== false && req.dbUser!.memoryEnabled;
-    if (allowMemory) {
-      const memRows = await db
-        .select()
-        .from(memories)
-        .where(and(eq(memories.userId, userId), eq(memories.active, true)))
-        .orderBy(desc(memories.updatedAt))
-        .limit(12);
-      if (memRows.length > 0) {
-        const memLines = memRows.map((m) => `- [${m.category}] ${m.content}`).join('\n');
-        systemParts.push(`User-approved preferences and context:\n${memLines}`);
-      }
+    if (memRows.length > 0) {
+      const memLines = memRows.map((m) => `- [${m.category}] ${m.content}`).join('\n');
+      systemParts.push(`User-approved preferences and context:\n${memLines}`);
     }
 
     const ragSources: MessageSource[] = [];
-    if (documentIds && documentIds.length > 0) {
-      const chunkRows = await db
-        .select({
-          content: documentChunks.content,
-          pageRef: documentChunks.pageRef,
-          embedding: documentChunks.embedding,
-          documentId: documentChunks.documentId,
-          docTitle: documents.title,
-        })
-        .from(documentChunks)
-        .innerJoin(documents, eq(documentChunks.documentId, documents.id))
-        .where(and(eq(documentChunks.userId, userId), inArray(documentChunks.documentId, documentIds)))
-        .limit(120);
-
-      if (chunkRows.length > 0) {
+    if (chunkRows.length > 0) {
+      await timer.time('rag_search', async () => {
         let qVec: number[] = [];
         try {
           const [vec] = await embedTexts([prompt]);
@@ -572,7 +574,7 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
             });
           }
         }
-      }
+      });
     }
 
     // Build stateless multi-turn input array
@@ -591,6 +593,7 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
     inputHistory.push({ type: 'user_input', content: [{ type: 'text', text: prompt }] });
 
     // Prepare SSE headers (disable proxy buffering so chunks stream immediately)
+    timer.applyHeader(res);
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
@@ -646,6 +649,14 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
     const seenUrls = new Set<string>();
     let realInputTokens: number | null = null;
     let realOutputTokens: number | null = null;
+    const aiStart = performance.now();
+    let firstTokenRecorded = false;
+    const markFirstToken = () => {
+      if (!firstTokenRecorded) {
+        firstTokenRecorded = true;
+        timer.record('ai_ttft', performance.now() - aiStart);
+      }
+    };
 
     const runGeminiStream = async (
       targetModel: string,
@@ -717,6 +728,7 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
           if (ev.event_type === 'step.delta' && ev.delta) {
             if (ev.delta.type === 'text' && ev.delta.text) {
               clearFirstTimer();
+              markFirstToken();
               fullText += ev.delta.text;
               sendEvent('delta', { text: ev.delta.text });
             } else if (ev.delta.type === 'thought_summary' && Array.isArray(ev.delta.summary)) {
@@ -786,6 +798,7 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
           messages: cohereMessages,
           signal: controller.signal,
           onDelta: (text) => {
+            markFirstToken();
             sendEvent('delta', { text });
           },
         });
@@ -810,6 +823,7 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
           messages: openrouterMessages,
           signal: controller.signal,
           onDelta: (text) => {
+            markFirstToken();
             sendEvent('delta', { text });
           },
         });
@@ -834,6 +848,7 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
           messages: groqMessages,
           signal: controller.signal,
           onDelta: (text) => {
+            markFirstToken();
             sendEvent('delta', { text });
           },
         });
@@ -858,6 +873,7 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
           messages: ollamaMessages,
           signal: controller.signal,
           onDelta: (text) => {
+            markFirstToken();
             sendEvent('delta', { text });
           },
         });
@@ -920,6 +936,7 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
       }
     } finally {
       clearInterval(heartbeat);
+      timer.record('ai_total', performance.now() - aiStart);
     }
 
     if (!fullText && !controller.signal.aborted) {
@@ -932,41 +949,50 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
       estimateTokenCount(systemParts.join('\n') + historyRows.map((h) => h.content).join('\n') + prompt);
     const outputTokens = realOutputTokens ?? estimateTokenCount(fullText + thoughtText);
 
-    const [savedAssistant] = await db
-      .insert(messages)
-      .values({
-        conversationId,
-        userId,
-        role: 'assistant',
-        content: fullText || '(Generation stopped before text was produced.)',
-        thoughtSummary: thoughtText || null,
-        model: effectiveModel,
-        inputTokens,
-        outputTokens,
-        sources: combinedSources,
-      })
-      .returning();
-
-    await recordUsage(
-      userId,
-      effectiveModel,
-      'chat',
-      inputTokens,
-      outputTokens,
-      effectiveProvider,
-      req.resolvedWorkspaceId ?? null,
+    const [savedAssistant] = await timer.time('db_save', () =>
+      db
+        .insert(messages)
+        .values({
+          conversationId,
+          userId,
+          role: 'assistant',
+          content: fullText || '(Generation stopped before text was produced.)',
+          thoughtSummary: thoughtText || null,
+          model: effectiveModel,
+          inputTokens,
+          outputTokens,
+          sources: combinedSources,
+        })
+        .returning(),
     );
-    await db
-      .update(conversations)
-      .set({ model: effectiveModel, updatedAt: new Date() })
-      .where(eq(conversations.id, conversationId));
 
     sendEvent('done', {
       message: savedAssistant,
       sources: combinedSources,
     });
+    timer.log(`model=${effectiveModel} provider=${effectiveProvider} web=${Boolean(useWebSearch)}`);
     res.end();
+
+    // Update usage metrics and conversation metadata without delaying the user stream end
+    void Promise.all([
+      recordUsage(
+        userId,
+        effectiveModel,
+        'chat',
+        inputTokens,
+        outputTokens,
+        effectiveProvider,
+        req.resolvedWorkspaceId ?? null,
+      ),
+      db
+        .update(conversations)
+        .set({ model: effectiveModel, updatedAt: new Date() })
+        .where(eq(conversations.id, conversationId)),
+    ]).catch((bgErr) => {
+      console.error('Post-chat usage/update failed:', bgErr);
+    });
   } catch (error) {
+    timer.log('status=error');
     const sanitized = sanitizeApiError(error);
     if (sanitized.status === 402 || sanitized.status === 429 || sanitized.status === 503) {
       console.warn(`Streaming chat unavailable (${sanitized.status}): ${sanitized.message}`);

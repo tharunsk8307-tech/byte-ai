@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -49,11 +49,29 @@ jobs:
           echo "KEYSTORE_SHA1=${KEYSTORE_SHA1}" >> "$GITHUB_ENV"
           echo "Keystore alias 'byteai' SHA-1: ${KEYSTORE_SHA1}"
 
+      - name: Read Android version and prepare release tag
+        run: |
+          VERSION_CODE=$(grep -E '^[[:space:]]*versionCode[[:space:]]*=' app/build.gradle.kts | head -n 1 | grep -oE '[0-9]+')
+          VERSION_NAME=$(grep -E '^[[:space:]]*versionName[[:space:]]*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$VERSION_CODE" ] || [ -z "$VERSION_NAME" ]; then
+            echo "::error::Could not parse versionCode/versionName from app/build.gradle.kts"
+            exit 1
+          fi
+          RELEASE_TAG="v${VERSION_NAME}-b${VERSION_CODE}"
+          RELEASE_APK_NAME="ByteAI-${RELEASE_TAG}.apk"
+          echo "VERSION_CODE=${VERSION_CODE}" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=${RELEASE_TAG}" >> "$GITHUB_ENV"
+          echo "RELEASE_APK_NAME=${RELEASE_APK_NAME}" >> "$GITHUB_ENV"
+          echo "Prepared release tag: ${RELEASE_TAG} (${RELEASE_APK_NAME})"
+
       - name: Build signed release APK
         run: |
           gradle assembleRelease --stacktrace
           test -f app/build/outputs/apk/release/app-release.apk
+          cp app/build/outputs/apk/release/app-release.apk "app/build/outputs/apk/release/${RELEASE_APK_NAME}"
           echo "APK_PATH=android/app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_ENV"
+          echo "VERSIONED_APK_PATH=android/app/build/outputs/apk/release/${RELEASE_APK_NAME}" >> "$GITHUB_ENV"
 
       - name: Verify APK signature and confirm SHA-1 matches byteai.keystore
         run: |
@@ -84,3 +102,18 @@ jobs:
           name: ByteAI-apk
           path: ${{ env.APK_PATH }}
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'workflow_dispatch' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ByteAI ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          make_latest: 'true'
+          files: |
+            ${{ env.VERSIONED_APK_PATH }}
+            ${{ env.APK_PATH }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

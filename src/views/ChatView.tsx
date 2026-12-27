@@ -25,6 +25,9 @@ import {
   Settings,
   Plus,
   Menu,
+  Mic,
+  Volume2,
+  Loader2,
 } from 'lucide-react';
 import { authFetch, getAuthToken } from '../lib/firebase.ts';
 import { useAppStore } from '../store/useAppStore.ts';
@@ -98,9 +101,19 @@ export function ChatView({
   const [openrouterConfigured, setOpenrouterConfigured] = useState(false);
   const [groqConfigured, setGroqConfigured] = useState(false);
   const [ollamaConfigured, setOllamaConfigured] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [speakingMsgId, setSpeakingMsgId] = useState<number | null>(null);
+  const [ttsLoadingMsgId, setTtsLoadingMsgId] = useState<number | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
+  const ttsCacheRef = useRef<Map<number, string>>(new Map());
 
   useEffect(() => {
     authFetch('/api/v1/models')
@@ -148,8 +161,37 @@ export function ChatView({
           : 'OpenRouter';
 
   useEffect(() => {
-    scrollEndRef.current?.scrollIntoView({ behavior: streaming ? 'auto' : 'smooth' });
+    if (streaming) {
+      if (scrollRafRef.current !== null) return;
+      scrollRafRef.current = window.requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        scrollEndRef.current?.scrollIntoView({ behavior: 'auto' });
+      });
+      return;
+    }
+    scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, streamText, streaming]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.onstop = null;
+        mediaRecorderRef.current.stop();
+      }
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+        mediaStreamRef.current = null;
+      }
+      if (ttsAudioRef.current) {
+        ttsAudioRef.current.pause();
+        ttsAudioRef.current.src = '';
+        ttsAudioRef.current = null;
+      }
+    };
+  }, []);
 
   const sendMessage = async (
     overridePrompt?: string,
@@ -324,6 +366,200 @@ export function ChatView({
     }
   };
 
+  const stripMarkdownForSpeech = (md: string): string => {
+    return md
+      .replace(/```[\s\S]*?```/g, ' code block omitted ')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+      .replace(/^\s*[-*+]\s+/gm, '')
+      .replace(/^\s*\d+\.\s+/gm, '')
+      .replace(/[*_~>#]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 1900);
+  };
+
+  const stopSpeechPlayback = () => {
+    if (ttsAudioRef.current) {
+      ttsAudioRef.current.pause();
+      ttsAudioRef.current.onended = null;
+      ttsAudioRef.current.onerror = null;
+      ttsAudioRef.current = null;
+    }
+    setSpeakingMsgId(null);
+  };
+
+  const uploadVoiceBlob = async (blob: Blob) => {
+    if (blob.size < 256) {
+      setError('No speech captured. Please hold or speak a bit longer and try again.');
+      return;
+    }
+    setTranscribing(true);
+    setError(null);
+    try {
+      const baseMime = (blob.type || 'audio/webm').split(';')[0].trim();
+      const ext = baseMime.includes('mp4')
+        ? 'mp4'
+        : baseMime.includes('ogg')
+          ? 'ogg'
+          : baseMime.includes('wav')
+            ? 'wav'
+            : 'webm';
+      const token = await getAuthToken();
+      const formData = new FormData();
+      formData.append('audio', blob, `voice-input.${ext}`);
+      formData.append('language', 'auto');
+
+      const res = await fetch('/api/v1/voice/transcribe', {
+        method: 'POST',
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        body: formData,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not transcribe audio.');
+      }
+      const transcript = typeof data.transcript === 'string' ? data.transcript.trim() : '';
+      if (!transcript) {
+        setError('Could not hear any words clearly. Please try again.');
+        return;
+      }
+      setInput((prev) => (prev.trim() ? `${prev.trim()} ${transcript}` : transcript));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Voice transcription failed.');
+    } finally {
+      setTranscribing(false);
+    }
+  };
+
+  const toggleVoiceRecording = async () => {
+    if (transcribing || streaming) return;
+
+    if (recording) {
+      const recorder = mediaRecorderRef.current;
+      if (recorder && recorder.state !== 'inactive') {
+        recorder.stop();
+      }
+      setRecording(false);
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setError('Voice recording is not supported on this device or browser.');
+      return;
+    }
+
+    setError(null);
+    stopSpeechPlayback();
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+
+      const preferredTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'];
+      const mimeType = preferredTypes.find((t) => MediaRecorder.isTypeSupported?.(t));
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+
+      audioChunksRef.current = [];
+      recorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) {
+          audioChunksRef.current.push(event.data);
+        }
+      };
+      recorder.onerror = () => {
+        setRecording(false);
+        stream.getTracks().forEach((track) => track.stop());
+        mediaStreamRef.current = null;
+        setError('Microphone recording encountered an error.');
+      };
+      recorder.onstop = () => {
+        const finalMime = recorder.mimeType || mimeType || 'audio/webm';
+        const blob = new Blob(audioChunksRef.current, { type: finalMime });
+        audioChunksRef.current = [];
+        stream.getTracks().forEach((track) => track.stop());
+        mediaStreamRef.current = null;
+        mediaRecorderRef.current = null;
+        setRecording(false);
+        void uploadVoiceBlob(blob);
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setRecording(true);
+    } catch (err) {
+      const msg =
+        err instanceof Error && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')
+          ? 'Microphone permission denied. Allow microphone access in settings to use voice input.'
+          : err instanceof Error
+            ? err.message
+            : 'Could not access the microphone.';
+      setError(msg);
+      setRecording(false);
+    }
+  };
+
+  const handleReadAloud = async (msg: ChatMessage) => {
+    if (speakingMsgId === msg.id) {
+      stopSpeechPlayback();
+      return;
+    }
+
+    stopSpeechPlayback();
+    setError(null);
+
+    try {
+      let audioUrl = ttsCacheRef.current.get(msg.id);
+      if (!audioUrl) {
+        const speechText = stripMarkdownForSpeech(msg.content);
+        if (!speechText) {
+          setError('Nothing readable in this message.');
+          return;
+        }
+        const language = /[\u0B80-\u0BFF]/.test(speechText) ? 'ta-IN' : 'en-US';
+        setTtsLoadingMsgId(msg.id);
+        const res = await authFetch('/api/v1/voice/tts', {
+          method: 'POST',
+          body: JSON.stringify({
+            text: speechText,
+            voice: 'Kore',
+            language,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.audioBase64) {
+          throw new Error(data.error || 'Could not generate speech audio.');
+        }
+        audioUrl = `data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`;
+        ttsCacheRef.current.set(msg.id, audioUrl);
+      }
+
+      const audio = new Audio(audioUrl);
+      ttsAudioRef.current = audio;
+      audio.onended = () => {
+        if (ttsAudioRef.current === audio) {
+          ttsAudioRef.current = null;
+          setSpeakingMsgId(null);
+        }
+      };
+      audio.onerror = () => {
+        if (ttsAudioRef.current === audio) {
+          ttsAudioRef.current = null;
+          setSpeakingMsgId(null);
+          setError('Could not play generated audio.');
+        }
+      };
+      setSpeakingMsgId(msg.id);
+      await audio.play();
+    } catch (err) {
+      setSpeakingMsgId(null);
+      setError(err instanceof Error ? err.message : 'Read-aloud failed.');
+    } finally {
+      setTtsLoadingMsgId((prev) => (prev === msg.id ? null : prev));
+    }
+  };
+
   const handleFeedback = async (msg: ChatMessage, value: 'up' | 'down') => {
     const next = msg.feedback === value ? null : value;
     setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, feedback: next } : m)));
@@ -434,33 +670,34 @@ export function ChatView({
   };
 
   const headerBtnClass =
-    'inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-white/[0.08] dark:bg-[#141222] dark:text-slate-200 dark:hover:bg-white/[0.06] disabled:opacity-40';
+    'inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-white/[0.08] dark:bg-[#141222] dark:text-slate-200 dark:hover:bg-white/[0.06] disabled:opacity-40 sm:px-3';
 
   return (
-    <div className="flex h-screen flex-col bg-slate-50 dark:bg-[#07060D]">
+    <div className="flex h-full min-h-0 w-full min-w-0 max-w-full flex-col bg-slate-50 dark:bg-[#07060D]">
       {/* Dedicated Chat Header matching ByteAI screenshot */}
-      <div className="flex h-16 shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-white/95 px-4 backdrop-blur-md dark:border-white/[0.06] dark:bg-[#0A0812]/95 lg:px-6 no-print">
-        <div className="flex items-center gap-2">
+      <div className="flex h-16 w-full min-w-0 max-w-full shrink-0 items-center justify-between gap-2 border-b border-slate-200 bg-white/95 px-2.5 backdrop-blur-md sm:gap-3 sm:px-4 lg:px-6 dark:border-white/[0.06] dark:bg-[#0A0812]/95 no-print">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           <button
             type="button"
             onClick={() => setMobileMenuOpen(true)}
             aria-label="Open menu"
-            className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 text-slate-600 lg:hidden dark:border-white/[0.08] dark:bg-[#141222] dark:text-slate-300"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 text-slate-600 lg:hidden dark:border-white/[0.08] dark:bg-[#141222] dark:text-slate-300"
           >
             <Menu className="h-4 w-4" />
           </button>
           <button
             type="button"
             onClick={() => setActiveSection('overview')}
+            aria-label="Back to workspace"
             className={headerBtnClass}
           >
             <ArrowLeft className="h-3.5 w-3.5" />
-            <span>Workspace</span>
+            <span className="hidden sm:inline">Workspace</span>
           </button>
         </div>
 
         {/* Centered ByteAI Brand */}
-        <div className="flex items-center gap-2.5">
+        <div className="flex shrink-0 items-center gap-2.5">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-white p-0.5 shadow-lg shadow-[#7C5CFF]/25 ring-1 ring-slate-200/80 dark:ring-white/15">
             <img
               src="/assets/aistudio/ByteAI_logo_square_b63c8d34.png"
@@ -479,7 +716,7 @@ export function ChatView({
         </div>
 
         {/* Right Utility Actions */}
-        <div className="flex items-center gap-1.5">
+        <div className="flex min-w-0 items-center justify-end gap-1.5 overflow-x-auto sm:overflow-visible">
           <button
             type="button"
             onClick={() => window.print()}
@@ -531,15 +768,15 @@ export function ChatView({
 
       {/* Active Conversation Toolbar */}
       {activeConversation && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white/70 px-4 py-2 dark:border-white/[0.05] dark:bg-[#0D0B17]/80 lg:px-6 no-print">
-          <div className="flex min-w-0 items-center gap-2">
+        <div className="flex w-full min-w-0 max-w-full flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white/70 px-3 py-2 sm:px-4 lg:px-6 dark:border-white/[0.05] dark:bg-[#0D0B17]/80 no-print">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
             {renaming ? (
-              <div className="flex items-center gap-2">
+              <div className="flex w-full min-w-0 flex-wrap items-center gap-2">
                 <input
                   value={renameDraft}
                   onChange={(e) => setRenameDraft(e.target.value)}
                   onKeyDown={(e) => e.key === 'Enter' && handleRename()}
-                  className="rounded-lg border border-slate-300 bg-transparent px-2.5 py-1 text-xs focus:border-[#7C5CFF] focus:outline-none dark:border-white/15"
+                  className="min-w-0 w-full flex-1 rounded-lg border border-slate-300 bg-transparent px-2.5 py-1 text-xs focus:border-[#7C5CFF] focus:outline-none dark:border-white/15"
                   autoFocus
                 />
                 <button
@@ -614,10 +851,10 @@ export function ChatView({
       )}
 
       {/* Messages Area */}
-      <div className="flex-1 overflow-y-auto px-4 py-6 lg:px-8">
-        <div className="mx-auto flex h-full max-w-3xl flex-col">
+      <div className="min-h-0 w-full min-w-0 max-w-full flex-1 overflow-y-auto px-3 py-5 sm:px-4 sm:py-6 lg:px-8">
+        <div className="mx-auto flex min-h-full w-full min-w-0 max-w-3xl flex-col">
           {messages.length === 0 && !streaming ? (
-            <div className="my-auto flex flex-col items-center py-10 text-center">
+            <div className="my-auto flex w-full min-w-0 flex-col items-center py-8 text-center sm:py-10">
               <div className="mb-6 flex h-20 w-20 items-center justify-center overflow-hidden rounded-2xl bg-white p-1.5 shadow-[0_0_50px_rgba(124,92,255,0.32)] ring-1 ring-slate-200/80 dark:ring-white/20">
                 <img
                   src="/assets/aistudio/ByteAI_logo_square_b63c8d34.png"
@@ -626,38 +863,38 @@ export function ChatView({
                 />
               </div>
 
-              <h1 className="font-display text-3xl font-extrabold tracking-tight text-slate-900 sm:text-4xl dark:text-white">
+              <h1 className="font-display text-2xl font-extrabold tracking-tight text-slate-900 break-words sm:text-4xl dark:text-white">
                 What can I help with?
               </h1>
-              <p className="mt-2.5 text-sm text-slate-500 dark:text-slate-400">
+              <p className="mt-2.5 max-w-md text-sm text-slate-500 dark:text-slate-400">
                 Ask anything. Learn, create, code and explore with ByteAI.
               </p>
 
-              <div className="mt-8 grid w-full max-w-xl grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="mt-8 grid w-full min-w-0 max-w-xl grid-cols-1 gap-3 sm:grid-cols-2">
                 {STARTER_PROMPTS.map((starter) => (
                   <button
                     key={starter}
                     type="button"
                     onClick={() => sendMessage(starter)}
-                    className="flex items-center gap-2.5 rounded-2xl border border-slate-200 bg-white px-4 py-3.5 text-left text-xs font-medium text-slate-700 transition-colors hover:border-[#7C5CFF]/50 hover:bg-slate-50 dark:border-white/[0.08] dark:bg-[#12101D] dark:text-slate-300 dark:hover:border-[#7C5CFF]/50 dark:hover:bg-[#181529]"
+                    className="flex w-full min-w-0 items-center gap-2.5 rounded-2xl border border-slate-200 bg-white px-4 py-3.5 text-left text-xs font-medium text-slate-700 transition-colors hover:border-[#7C5CFF]/50 hover:bg-slate-50 dark:border-white/[0.08] dark:bg-[#12101D] dark:text-slate-300 dark:hover:border-[#7C5CFF]/50 dark:hover:bg-[#181529]"
                   >
                     <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#7C5CFF] dark:text-[#A78BFA]" />
-                    <span>{starter}</span>
+                    <span className="min-w-0 break-words">{starter}</span>
                   </button>
                 ))}
               </div>
             </div>
           ) : (
-            <div className="space-y-6 pb-4">
+            <div className="w-full min-w-0 space-y-5 pb-4 sm:space-y-6">
               {messages.map((msg) => {
                 const isUser = msg.role === 'user';
                 return (
-                  <div key={msg.id} className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
+                  <div key={msg.id} className={`flex w-full min-w-0 ${isUser ? 'justify-end' : 'justify-start'}`}>
                     <div
                       className={
                         isUser
-                          ? 'max-w-[85%] rounded-2xl bg-gradient-to-r from-[#7C5CFF] to-[#936BFF] px-4 py-3 text-sm leading-relaxed text-white shadow-md shadow-[#7C5CFF]/20'
-                          : 'w-full min-w-0 max-w-full rounded-2xl border border-slate-200 bg-white p-5 dark:border-white/[0.07] dark:bg-[#141222]'
+                          ? 'min-w-0 max-w-[90%] break-words rounded-2xl bg-gradient-to-r from-[#7C5CFF] to-[#936BFF] px-3.5 py-2.5 text-sm leading-relaxed text-white shadow-md shadow-[#7C5CFF]/20 [overflow-wrap:anywhere] sm:max-w-[85%] sm:px-4 sm:py-3'
+                          : 'w-full min-w-0 max-w-full rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-5 dark:border-white/[0.07] dark:bg-[#141222]'
                       }
                     >
                       {isUser ? (
@@ -714,13 +951,13 @@ export function ChatView({
                           </div>
                         )
                       ) : (
-                        <div>
-                          <div className="mb-2.5 flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-                            <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-white">
+                        <div className="min-w-0 max-w-full">
+                          <div className="mb-2.5 flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+                            <span className="inline-flex shrink-0 items-center gap-1.5 font-semibold text-slate-800 dark:text-white">
                               <Sparkles className="h-3.5 w-3.5 text-[#7C5CFF] dark:text-[#A78BFA]" />
                               ByteAI
                             </span>
-                            <span className="tabular-nums">
+                            <span className="min-w-0 max-w-full truncate tabular-nums">
                               {msg.model || 'gemini-helium'} ·{' '}
                               {new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                             </span>
@@ -772,10 +1009,10 @@ export function ChatView({
                                       href={src.url}
                                       target="_blank"
                                       rel="noopener noreferrer"
-                                      className="inline-flex items-center gap-1 text-[#7C5CFF] hover:underline dark:text-[#A78BFA]"
+                                      className="inline-flex min-w-0 max-w-full items-center gap-1 text-[#7C5CFF] hover:underline dark:text-[#A78BFA]"
                                     >
-                                      <ExternalLink className="h-3 w-3" />
-                                      <span className="max-w-[240px] truncate">{src.title || src.url}</span>
+                                      <ExternalLink className="h-3 w-3 shrink-0" />
+                                      <span className="min-w-0 max-w-full truncate">{src.title || src.url}</span>
                                     </a>
                                   ),
                                 )}
@@ -791,6 +1028,32 @@ export function ChatView({
                             >
                               {copiedId === msg.id ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                               <span>{copiedId === msg.id ? 'Copied' : 'Copy'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleReadAloud(msg)}
+                              disabled={ttsLoadingMsgId !== null && ttsLoadingMsgId !== msg.id}
+                              aria-label={speakingMsgId === msg.id ? 'Stop reading aloud' : 'Read message aloud'}
+                              className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs transition-colors disabled:opacity-40 ${
+                                speakingMsgId === msg.id
+                                  ? 'bg-[#7C5CFF]/15 font-medium text-[#6D28D9] dark:text-[#C4B5FD]'
+                                  : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-white/[0.06] dark:hover:text-white'
+                              }`}
+                            >
+                              {ttsLoadingMsgId === msg.id ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : speakingMsgId === msg.id ? (
+                                <Square className="h-3 w-3 fill-current" />
+                              ) : (
+                                <Volume2 className="h-3.5 w-3.5" />
+                              )}
+                              <span>
+                                {ttsLoadingMsgId === msg.id
+                                  ? 'Loading...'
+                                  : speakingMsgId === msg.id
+                                    ? 'Stop'
+                                    : 'Listen'}
+                              </span>
                             </button>
                             <button
                               type="button"
@@ -844,21 +1107,21 @@ export function ChatView({
               })}
 
               {streaming && (
-                <div className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-white/[0.07] dark:bg-[#141222]">
-                  <div className="mb-2 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                <div className="w-full min-w-0 max-w-full rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-5 dark:border-white/[0.07] dark:bg-[#141222]">
+                  <div className="mb-2 flex min-w-0 flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
                     <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-white">
                       <Sparkles className="h-3.5 w-3.5 animate-pulse text-[#A78BFA]" />
                       ByteAI
                     </span>
-                    <span>Generating response...</span>
+                    <span className="truncate">Generating response...</span>
                   </div>
                   {streamThought && (
-                    <div className="mb-3 whitespace-pre-wrap rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 dark:border-white/[0.06] dark:bg-[#0E0C18] dark:text-slate-400">
+                    <div className="mb-3 whitespace-pre-wrap break-words rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 dark:border-white/[0.06] dark:bg-[#0E0C18] dark:text-slate-400">
                       {streamThought}
                     </div>
                   )}
                   {streamText ? (
-                    <MarkdownRenderer content={streamText} />
+                    <MarkdownRenderer content={streamText} isStreaming />
                   ) : (
                     <SkeletonMessageLines lines={3} />
                   )}
@@ -936,16 +1199,17 @@ export function ChatView({
       </div>
 
       {/* Floating Rounded Composer Bar */}
-      <div className="shrink-0 px-4 pb-5 pt-2 lg:px-8 no-print">
-        <div className="mx-auto max-w-3xl">
-          <div className="rounded-2xl border border-slate-200 bg-white p-2 shadow-xl shadow-slate-900/5 dark:border-white/[0.09] dark:bg-[#13111E] dark:shadow-black/50">
-            <div className="flex flex-wrap items-center gap-2 px-1 pb-2">
+      <div className="w-full min-w-0 max-w-full shrink-0 px-2.5 pb-3.5 pt-2 sm:px-4 sm:pb-5 lg:px-8 no-print">
+        <div className="mx-auto w-full min-w-0 max-w-3xl">
+          <div className="w-full min-w-0 max-w-full rounded-2xl border border-slate-200 bg-white p-2 shadow-xl shadow-slate-900/5 dark:border-white/[0.09] dark:bg-[#13111E] dark:shadow-black/50">
+            {/* Row 1: Action toggle buttons (separate row so doc picker is never clipped) */}
+            <div className="flex w-full min-w-0 max-w-full flex-wrap items-center gap-1.5 px-0.5 pb-1.5">
               <div className="relative">
                 <button
                   type="button"
                   onClick={() => setShowDocPicker(!showDocPicker)}
                   title="Attach documents for RAG context"
-                  className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
                     attachedDocIds.length > 0
                       ? 'border-[#7C5CFF]/60 bg-[#7C5CFF]/15 text-[#6D28D9] dark:text-[#C4B5FD]'
                       : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-white/[0.08] dark:bg-[#1A172B] dark:text-slate-300 dark:hover:bg-white/[0.08]'
@@ -956,7 +1220,7 @@ export function ChatView({
                 </button>
 
                 {showDocPicker && (
-                  <div className="absolute bottom-10 left-0 z-30 w-64 rounded-2xl border border-slate-200 bg-white p-2.5 shadow-2xl dark:border-white/[0.09] dark:bg-[#161425]">
+                  <div className="absolute bottom-10 left-0 z-30 w-[min(16rem,calc(100vw-2rem))] max-w-[calc(100vw-2rem)] rounded-2xl border border-slate-200 bg-white p-2.5 shadow-2xl dark:border-white/[0.09] dark:bg-[#161425]">
                     <p className="px-2 py-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
                       Attach documents for RAG
                     </p>
@@ -984,11 +1248,42 @@ export function ChatView({
                 )}
               </div>
 
+              {isGeminiSelected && (
+                <button
+                  type="button"
+                  onClick={() => setUseWebSearch(!useWebSearch)}
+                  className={`inline-flex shrink-0 items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    useWebSearch
+                      ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                      : 'border-slate-200 text-slate-600 hover:bg-slate-100 dark:border-white/[0.08] dark:text-slate-400 dark:hover:bg-white/[0.06]'
+                  }`}
+                >
+                  <Globe className="h-3.5 w-3.5" />
+                  <span>Web</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setUseMemory(!useMemory)}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  useMemory
+                    ? 'border-[#7C5CFF]/60 bg-[#7C5CFF]/15 text-[#6D28D9] dark:text-[#C4B5FD]'
+                    : 'border-slate-200 text-slate-600 hover:bg-slate-100 dark:border-white/[0.08] dark:text-slate-400 dark:hover:bg-white/[0.06]'
+                }`}
+              >
+                <Brain className="h-3.5 w-3.5" />
+                <span>Memory</span>
+              </button>
+            </div>
+
+            {/* Row 2: Model, Thinking & Project dropdowns constrained to 100% width */}
+            <div className="flex w-full min-w-0 max-w-full flex-wrap items-center gap-1.5 px-0.5 pb-2">
               <select
                 value={selectedModel}
                 onChange={(e) => setSelectedModel(e.target.value)}
                 aria-label="Select AI model"
-                className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-[#7C5CFF] focus:outline-none dark:border-white/[0.08] dark:bg-[#1A172B] dark:text-slate-200"
+                className="w-full min-w-0 max-w-full truncate rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-[#7C5CFF] focus:outline-none sm:w-auto sm:max-w-[240px] dark:border-white/[0.08] dark:bg-[#1A172B] dark:text-slate-200"
               >
                 <optgroup label="Gemini">
                   <option value="gemini-helium">Gemini Helium</option>
@@ -1059,7 +1354,7 @@ export function ChatView({
                   value={thinkingLevel}
                   onChange={(e) => setThinkingLevel(e.target.value as 'high' | 'medium' | 'low' | 'minimal')}
                   aria-label="Select reasoning depth"
-                  className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-[#7C5CFF] focus:outline-none dark:border-white/[0.08] dark:bg-[#1A172B] dark:text-slate-200"
+                  className="min-w-0 max-w-full flex-1 truncate rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-[#7C5CFF] focus:outline-none sm:w-auto sm:flex-initial dark:border-white/[0.08] dark:bg-[#1A172B] dark:text-slate-200"
                 >
                   <option value="high">High thinking</option>
                   <option value="medium">Medium thinking</option>
@@ -1073,7 +1368,7 @@ export function ChatView({
                   value={activeProjectId ?? ''}
                   onChange={(e) => setActiveProjectId(e.target.value ? Number(e.target.value) : null)}
                   aria-label="Select project context"
-                  className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-[#7C5CFF] focus:outline-none dark:border-white/[0.08] dark:bg-[#1A172B] dark:text-slate-200"
+                  className="min-w-0 max-w-full flex-1 truncate rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-[#7C5CFF] focus:outline-none sm:w-auto sm:flex-initial dark:border-white/[0.08] dark:bg-[#1A172B] dark:text-slate-200"
                 >
                   <option value="">No project</option>
                   {projects.map((p) => (
@@ -1083,37 +1378,9 @@ export function ChatView({
                   ))}
                 </select>
               )}
-
-              {isGeminiSelected && (
-                <button
-                  type="button"
-                  onClick={() => setUseWebSearch(!useWebSearch)}
-                  className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                    useWebSearch
-                      ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
-                      : 'border-slate-200 text-slate-600 hover:bg-slate-100 dark:border-white/[0.08] dark:text-slate-400 dark:hover:bg-white/[0.06]'
-                  }`}
-                >
-                  <Globe className="h-3.5 w-3.5" />
-                  <span>Web</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => setUseMemory(!useMemory)}
-                className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                  useMemory
-                    ? 'border-[#7C5CFF]/60 bg-[#7C5CFF]/15 text-[#6D28D9] dark:text-[#C4B5FD]'
-                    : 'border-slate-200 text-slate-600 hover:bg-slate-100 dark:border-white/[0.08] dark:text-slate-400 dark:hover:bg-white/[0.06]'
-                }`}
-              >
-                <Brain className="h-3.5 w-3.5" />
-                <span>Memory</span>
-              </button>
             </div>
 
-            <div className="flex items-end gap-2 px-1">
+            <div className="flex w-full min-w-0 items-end gap-2 px-0.5">
               <textarea
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
@@ -1125,8 +1392,34 @@ export function ChatView({
                 }}
                 rows={1}
                 placeholder="Message ByteAI..."
-                className="max-h-40 min-h-[40px] flex-1 resize-none bg-transparent px-2.5 py-2 text-sm text-slate-900 placeholder-slate-400 focus:outline-none dark:text-slate-100 dark:placeholder-slate-500"
+                className="min-h-[40px] max-h-40 min-w-0 flex-1 resize-none bg-transparent px-2.5 py-2 text-sm text-slate-900 placeholder-slate-400 focus:outline-none dark:text-slate-100 dark:placeholder-slate-500"
               />
+              <button
+                type="button"
+                onClick={toggleVoiceRecording}
+                disabled={streaming || transcribing}
+                aria-label={
+                  transcribing
+                    ? 'Transcribing voice input'
+                    : recording
+                      ? 'Stop voice recording'
+                      : 'Start voice input'
+                }
+                title={recording ? 'Stop recording' : 'Voice input'}
+                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border transition-all disabled:opacity-40 ${
+                  recording
+                    ? 'animate-pulse border-rose-500 bg-rose-600 text-white shadow-lg shadow-rose-600/30 hover:bg-rose-700'
+                    : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:border-white/[0.08] dark:bg-[#1A172B] dark:text-slate-300 dark:hover:bg-white/[0.08] dark:hover:text-white'
+                }`}
+              >
+                {transcribing ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : recording ? (
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                ) : (
+                  <Mic className="h-4 w-4" />
+                )}
+              </button>
               {streaming ? (
                 <button
                   type="button"
@@ -1140,7 +1433,7 @@ export function ChatView({
                 <button
                   type="button"
                   onClick={() => sendMessage()}
-                  disabled={!input.trim()}
+                  disabled={!input.trim() || recording || transcribing}
                   aria-label="Send message"
                   className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#7C5CFF] to-[#936BFF] text-white shadow-lg shadow-[#7C5CFF]/30 transition-all hover:brightness-110 disabled:opacity-40"
                 >
@@ -1149,8 +1442,12 @@ export function ChatView({
               )}
             </div>
           </div>
-          <p className="mt-2 text-center text-[11px] text-slate-500 dark:text-slate-500">
-            {activeProviderLabel} · {selectedModel}
+          <p className="mt-2 max-w-full truncate text-center text-[11px] text-slate-500 dark:text-slate-500">
+            {recording
+              ? 'Listening... tap the mic button to stop'
+              : transcribing
+                ? 'Transcribing voice...'
+                : `${activeProviderLabel} · ${selectedModel}`}
           </p>
         </div>
       </div>

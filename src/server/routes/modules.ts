@@ -36,6 +36,7 @@ import {
   startAiHordeImageJob,
 } from '../horde.ts';
 import { enforceRateLimitAndQuota } from '../quotas.ts';
+import { RequestTimer } from '../timing.ts';
 
 const router = Router();
 router.use(requireAuth);
@@ -359,32 +360,326 @@ router.get('/research', async (req: AuthRequest, res) => {
   }
 });
 
-router.post('/research', enforceRateLimitAndQuota({ feature: 'research' }), async (req: AuthRequest, res) => {
-  try {
-    const schema = z.object({
-      query: z.string().min(4).max(1500),
-      depth: z.enum(['brief', 'comprehensive', 'executive']).default('comprehensive'),
-      useWebSearch: z.boolean().optional(),
+const RESEARCH_OVERALL_TIMEOUT_MS = 50_000;
+const RESEARCH_HELIUM_FIRST_TOKEN_MS = 6_000;
+const RESEARCH_SEARCH_FIRST_TOKEN_MS = 20_000;
+
+const researchSchema = z.object({
+  query: z.string().min(4).max(1500),
+  depth: z.enum(['brief', 'comprehensive', 'executive']).default('comprehensive'),
+  useWebSearch: z.boolean().optional(),
+});
+
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  let id: ReturnType<typeof setTimeout> | null = null;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    id = setTimeout(() => reject(new Error(message)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (id) clearTimeout(id);
+  });
+}
+
+function buildResearchPrompts(query: string, depth: 'brief' | 'comprehensive' | 'executive', useWebSearch: boolean) {
+  return {
+    input: `Conduct ${depth} ${useWebSearch ? 'web-grounded ' : ''}research analysis on: "${query}".\n\nInclude:\n1. Executive Summary (2-4 sentences)\n2. Key Findings and comparisons\n3. Trade-offs, Risks, and Open Questions\n4. Actionable Recommendations`,
+    systemInstruction: useWebSearch
+      ? 'You are ByteAI Web Research. Rely strictly on live search results, distinguish verified facts from analysis, and write a clean Markdown report.'
+      : 'You are ByteAI Research. Note briefly at the top that live web search is off so findings come from model knowledge rather than live browsing, then write a clear, structured Markdown briefing.',
+  };
+}
+
+function extractResearchSummary(content: string): string {
+  const firstPara =
+    content.split('\n\n').find((p) => p.trim().length > 40 && !p.trim().startsWith('#')) ??
+    content.slice(0, 260);
+  return firstPara.replace(/[#*_`]/g, '').trim().slice(0, 320);
+}
+
+router.post('/research/stream', enforceRateLimitAndQuota({ feature: 'research' }), async (req: AuthRequest, res) => {
+  const parsed = researchSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Please enter a valid research topic (at least 4 characters).' });
+    return;
+  }
+
+  const { query, depth, useWebSearch = false } = parsed.data;
+  const { input, systemInstruction } = buildResearchPrompts(query, depth, useWebSearch);
+  const timer = new RequestTimer('research/stream');
+  const overallStartedAt = Date.now();
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const sendEvent = (event: string, data: Record<string, unknown>) => {
+    if (!res.writableEnded) {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    }
+  };
+
+  const heartbeat = setInterval(() => {
+    if (!res.writableEnded) res.write(': keep-alive\n\n');
+  }, 10_000);
+
+  let clientClosed = false;
+  res.on('close', () => {
+    clearInterval(heartbeat);
+    if (!res.writableEnded) clientClosed = true;
+  });
+
+  const remainingMs = () => Math.max(1_000, RESEARCH_OVERALL_TIMEOUT_MS - (Date.now() - overallStartedAt));
+
+  let fullText = '';
+  const sources: MessageSource[] = [];
+  const seenUrls = new Set<string>();
+  let effectiveModel = 'gemini-helium';
+  let aiStart = performance.now();
+  let firstTokenRecorded = false;
+
+  const markFirstToken = () => {
+    if (!firstTokenRecorded) {
+      firstTokenRecorded = true;
+      timer.record('ai_ttft', performance.now() - aiStart);
+      sendEvent('progress', {
+        stage: 'generating',
+        detail: `Streaming ${depth} briefing...`,
+      });
+    }
+  };
+
+  const runStreamAttempt = async (
+    targetModel: string,
+    thinkingLevel: 'medium' | 'minimal',
+    allowSearch: boolean,
+    firstTokenTimeoutMs: number,
+  ) => {
+    let timedOut = false;
+    let firstTimer: ReturnType<typeof setTimeout> | null = null;
+    let overallTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearTimers = () => {
+      if (firstTimer) {
+        clearTimeout(firstTimer);
+        firstTimer = null;
+      }
+      if (overallTimer) {
+        clearTimeout(overallTimer);
+        overallTimer = null;
+      }
+    };
+
+    const firstTimeoutPromise = new Promise<never>((_resolve, reject) => {
+      firstTimer = setTimeout(() => {
+        timedOut = true;
+        reject(new Error(`RESEARCH_FIRST_TOKEN_TIMEOUT_${targetModel}`));
+      }, Math.min(firstTokenTimeoutMs, remainingMs()));
     });
-    const parsed = schema.safeParse(req.body);
+
+    const overallTimeoutPromise = new Promise<never>((_resolve, reject) => {
+      overallTimer = setTimeout(() => {
+        timedOut = true;
+        reject(new Error('Research timed out after 50 seconds on the server. Please retry or turn off Live Web.'));
+      }, remainingMs());
+    });
+
+    const execute = async () => {
+      let stream;
+      try {
+        stream = await ai.interactions.create({
+          model: targetModel,
+          input,
+          system_instruction: systemInstruction,
+          generation_config: { thinking_level: thinkingLevel },
+          tools: allowSearch ? [{ type: 'google_search' as const }] : undefined,
+          stream: true,
+          store: false,
+        });
+      } catch (searchErr) {
+        const msg = searchErr instanceof Error ? searchErr.message : String(searchErr);
+        if (allowSearch && (msg.includes('429') || msg.toLowerCase().includes('quota'))) {
+          throw new Error(
+            'Live Web Search grounding requires a billing-enabled API key quota. Disable Live Web Search to generate a structured briefing without web browsing.',
+          );
+        }
+        throw searchErr;
+      }
+
+      for await (const event of stream) {
+        if (clientClosed || timedOut) break;
+        const ev = event as {
+          event_type?: string;
+          delta?: {
+            type?: string;
+            text?: string;
+            annotations?: Array<{ type?: string; url?: string; title?: string }>;
+          };
+          interaction?: { steps?: unknown[] };
+        };
+
+        if (ev.event_type === 'step.delta' && ev.delta) {
+          if (ev.delta.type === 'text' && ev.delta.text) {
+            if (firstTimer) {
+              clearTimeout(firstTimer);
+              firstTimer = null;
+            }
+            markFirstToken();
+            fullText += ev.delta.text;
+            sendEvent('delta', { text: ev.delta.text });
+          }
+          if (Array.isArray(ev.delta.annotations)) {
+            for (const ann of ev.delta.annotations) {
+              if (ann.type === 'url_citation' && ann.url && !seenUrls.has(ann.url)) {
+                seenUrls.add(ann.url);
+                sources.push({ url: ann.url, title: ann.title });
+              }
+            }
+          }
+        } else if (ev.event_type === 'interaction.completed' && ev.interaction?.steps) {
+          const extracted = extractSourcesFromSteps(ev.interaction.steps);
+          for (const s of extracted) {
+            if (!seenUrls.has(s.url)) {
+              seenUrls.add(s.url);
+              sources.push(s);
+            }
+          }
+        }
+      }
+      clearTimers();
+    };
+
+    try {
+      await Promise.race([execute(), firstTimeoutPromise, overallTimeoutPromise]);
+    } catch (err) {
+      clearTimers();
+      throw err;
+    }
+  };
+
+  try {
+    sendEvent('progress', {
+      stage: useWebSearch ? 'searching' : 'analyzing',
+      detail: useWebSearch
+        ? 'Searching live web sources and verifying facts...'
+        : 'Analyzing topic with Gemini Helium...',
+    });
+
+    aiStart = performance.now();
+    try {
+      await runStreamAttempt(
+        'gemini-helium',
+        'medium',
+        useWebSearch,
+        useWebSearch ? RESEARCH_SEARCH_FIRST_TOKEN_MS : RESEARCH_HELIUM_FIRST_TOKEN_MS,
+      );
+    } catch (firstErr) {
+      const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+      const shouldFallback =
+        !fullText &&
+        !clientClosed &&
+        remainingMs() > 6_000 &&
+        (msg.startsWith('RESEARCH_FIRST_TOKEN_TIMEOUT_') ||
+          msg.includes('503') ||
+          msg.toLowerCase().includes('deadline'));
+
+      if (!shouldFallback) {
+        throw firstErr;
+      }
+
+      effectiveModel = 'gemini-3.5-flash-lite';
+      sendEvent('progress', {
+        stage: 'fallback',
+        detail: 'Gemini Helium was slow to respond — switching to Gemini 3.5 Flash Lite for a faster briefing...',
+      });
+      await runStreamAttempt('gemini-3.5-flash-lite', 'minimal', false, Math.min(25_000, remainingMs()));
+    } finally {
+      timer.record(useWebSearch ? 'search_and_ai_total' : 'ai_total', performance.now() - aiStart);
+      clearInterval(heartbeat);
+    }
+
+    if (clientClosed) {
+      timer.log('status=aborted');
+      return;
+    }
+
+    if (!fullText.trim()) {
+      throw new Error('The AI model returned an empty research report. Please retry.');
+    }
+
+    sendEvent('progress', {
+      stage: 'saving',
+      detail: 'Saving briefing to your workspace...',
+    });
+
+    const summary = extractResearchSummary(fullText);
+    const [created] = await timer.time('db_save', () =>
+      db
+        .insert(researchReports)
+        .values({
+          userId: req.dbUser!.id,
+          query,
+          depth,
+          summary,
+          content: fullText,
+          sources,
+        })
+        .returning(),
+    );
+
+    sendEvent('done', { report: created, model: effectiveModel, timing: timer.summary() });
+    timer.log(`model=${effectiveModel} depth=${depth} web=${useWebSearch}`);
+    res.end();
+
+    void recordUsage(
+      req.dbUser!.id,
+      effectiveModel,
+      'research',
+      estimateTokenCount(query),
+      estimateTokenCount(fullText),
+      'gemini',
+      req.resolvedWorkspaceId ?? null,
+    ).catch((err) => console.error('Research usage record failed:', err));
+  } catch (error) {
+    clearInterval(heartbeat);
+    timer.log(`status=error web=${useWebSearch}`);
+    const sanitized = sanitizeApiError(error);
+    console.error('Research stream failed:', sanitized.message);
+    sendEvent('error', { error: sanitized.message });
+    res.end();
+  }
+});
+
+router.post('/research', enforceRateLimitAndQuota({ feature: 'research' }), async (req: AuthRequest, res) => {
+  const timer = new RequestTimer('research');
+  try {
+    const parsed = researchSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Please enter a valid research topic.' });
       return;
     }
 
-    const { query, depth, useWebSearch } = parsed.data;
+    const { query, depth, useWebSearch = false } = parsed.data;
+    const { input, systemInstruction } = buildResearchPrompts(query, depth, useWebSearch);
     let response;
     try {
-      response = await ai.interactions.create({
-        model: 'gemini-helium',
-        input: `Conduct ${depth} ${useWebSearch ? 'web-grounded ' : ''}research analysis on: "${query}".\n\nInclude:\n1. Executive Summary (2-4 sentences)\n2. Key Findings and comparisons\n3. Trade-offs, Risks, and Open Questions\n4. Actionable Recommendations`,
-        system_instruction: useWebSearch
-          ? 'You are ByteAI Web Research. Rely strictly on live search results, distinguish verified facts from analysis, and write a clean Markdown report.'
-          : 'You are ByteAI Research. Note briefly at the top that live web search is off so findings come from model knowledge rather than live browsing, then write a clear, structured Markdown briefing.',
-        generation_config: { thinking_level: 'high' },
-        tools: useWebSearch ? [{ type: 'google_search' }] : undefined,
-        store: false,
-      });
+      response = await timer.time(
+        useWebSearch ? 'search_and_ai' : 'ai_model',
+        () =>
+          withTimeout(
+            ai.interactions.create({
+              model: 'gemini-helium',
+              input,
+              system_instruction: systemInstruction,
+              generation_config: { thinking_level: 'medium' },
+              tools: useWebSearch ? [{ type: 'google_search' }] : undefined,
+              store: false,
+            }),
+            RESEARCH_OVERALL_TIMEOUT_MS,
+            'Research timed out after 50 seconds on the server. Please retry or turn off Live Web.',
+          ),
+      );
     } catch (searchErr) {
       const msg = searchErr instanceof Error ? searchErr.message : String(searchErr);
       if (useWebSearch && (msg.includes('429') || msg.toLowerCase().includes('quota'))) {
@@ -397,24 +692,37 @@ router.post('/research', enforceRateLimitAndQuota({ feature: 'research' }), asyn
 
     const content = response.output_text ?? 'No research output returned.';
     const sources = extractSourcesFromSteps(response.steps as unknown[] | undefined);
-    const firstPara = content.split('\n\n').find((p) => p.trim().length > 40 && !p.trim().startsWith('#')) ?? content.slice(0, 260);
-    const summary = firstPara.replace(/[#*_`]/g, '').trim().slice(0, 320);
+    const summary = extractResearchSummary(content);
 
-    const [created] = await db
-      .insert(researchReports)
-      .values({
-        userId: req.dbUser!.id,
-        query,
-        depth,
-        summary,
-        content,
-        sources,
-      })
-      .returning();
+    const [created] = await timer.time('db_save', () =>
+      db
+        .insert(researchReports)
+        .values({
+          userId: req.dbUser!.id,
+          query,
+          depth,
+          summary,
+          content,
+          sources,
+        })
+        .returning(),
+    );
 
-    await recordUsage(req.dbUser!.id, 'gemini-helium', 'research', estimateTokenCount(query), estimateTokenCount(content), 'gemini', req.resolvedWorkspaceId ?? null);
+    timer.applyHeader(res);
+    timer.log(`model=gemini-helium depth=${depth} web=${useWebSearch}`);
     res.status(201).json({ report: created });
+
+    void recordUsage(
+      req.dbUser!.id,
+      'gemini-helium',
+      'research',
+      estimateTokenCount(query),
+      estimateTokenCount(content),
+      'gemini',
+      req.resolvedWorkspaceId ?? null,
+    ).catch((err) => console.error('Research usage record failed:', err));
   } catch (error) {
+    timer.log('status=error');
     console.error('Research request failed:', error);
     const sanitized = sanitizeApiError(error);
     res.status(sanitized.status).json({ error: sanitized.message });

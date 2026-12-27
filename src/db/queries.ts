@@ -29,6 +29,18 @@ export function toSafeUser(user: typeof users.$inferSelect) {
   };
 }
 
+const USER_CACHE_TTL_MS = 30_000;
+const LAST_LOGIN_UPDATE_INTERVAL_MS = 5 * 60_000;
+const userCache = new Map<string, { user: typeof users.$inferSelect; expiresAt: number }>();
+
+export function invalidateUserCache(uid?: string): void {
+  if (uid) {
+    userCache.delete(uid);
+  } else {
+    userCache.clear();
+  }
+}
+
 export async function getOrCreateUser(
   uid: string,
   email: string,
@@ -36,20 +48,45 @@ export async function getOrCreateUser(
   avatarUrl: string | null,
 ) {
   try {
+    const now = Date.now();
+    const cached = userCache.get(uid);
+    if (
+      cached &&
+      cached.expiresAt > now &&
+      cached.user.email === email &&
+      (avatarUrl === null || cached.user.avatarUrl === avatarUrl)
+    ) {
+      return cached.user;
+    }
+
     const existing = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
     if (existing.length > 0) {
+      const row = existing[0];
+      const emailChanged = row.email !== email;
+      const nameMissing = !row.displayName && Boolean(displayName);
+      const avatarChanged = avatarUrl !== null && avatarUrl !== row.avatarUrl;
+      const lastLoginMs = row.lastLoginAt ? new Date(row.lastLoginAt).getTime() : 0;
+      const loginStale = now - lastLoginMs > LAST_LOGIN_UPDATE_INTERVAL_MS;
+
+      if (!emailChanged && !nameMissing && !avatarChanged && !loginStale) {
+        userCache.set(uid, { user: row, expiresAt: now + USER_CACHE_TTL_MS });
+        return row;
+      }
+
       const updated = await db
         .update(users)
         .set({
           email,
-          displayName: existing[0].displayName || displayName,
-          avatarUrl: avatarUrl ?? existing[0].avatarUrl,
+          displayName: row.displayName || displayName,
+          avatarUrl: avatarUrl ?? row.avatarUrl,
           lastLoginAt: new Date(),
           updatedAt: new Date(),
         })
         .where(eq(users.uid, uid))
         .returning();
-      return updated[0];
+      const fresh = updated[0] ?? row;
+      userCache.set(uid, { user: fresh, expiresAt: now + USER_CACHE_TTL_MS });
+      return fresh;
     }
 
     const totalUsersResult = await db
@@ -74,7 +111,8 @@ export async function getOrCreateUser(
       .returning();
 
     if (inserted[0]) {
-      await logAudit(inserted[0].id, 'user.login', 'users', String(inserted[0].id), {
+      userCache.set(uid, { user: inserted[0], expiresAt: now + USER_CACHE_TTL_MS });
+      void logAudit(inserted[0].id, 'user.login', 'users', String(inserted[0].id), {
         firstSignIn: true,
         role: inserted[0].role,
       });
@@ -82,6 +120,9 @@ export async function getOrCreateUser(
     }
 
     const [fallback] = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
+    if (fallback) {
+      userCache.set(uid, { user: fallback, expiresAt: now + USER_CACHE_TTL_MS });
+    }
     return fallback;
   } catch (error) {
     console.error('Database user upsert failed:', error);

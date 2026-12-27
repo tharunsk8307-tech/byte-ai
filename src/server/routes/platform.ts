@@ -21,7 +21,7 @@ import { isOpenRouterConfigured } from '../openrouter.ts';
 import { isGroqConfigured } from '../groq.ts';
 import { isOllamaConfigured } from '../ollama.ts';
 import { isAiHordeConfigured } from '../horde.ts';
-import { generateInviteCode, logAudit, toSafeUser } from '../../db/queries.ts';
+import { generateInviteCode, invalidateUserCache, logAudit, toSafeUser } from '../../db/queries.ts';
 import { isPrivateOrLoopbackHost, validateExternalEndpointUrl } from '../security.ts';
 
 const router = Router();
@@ -76,6 +76,7 @@ router.patch('/users/me', async (req: AuthRequest, res) => {
       .where(eq(users.id, req.dbUser!.id))
       .returning();
 
+    invalidateUserCache(req.dbUser!.uid);
     res.json({ user: toSafeUser(updated) });
   } catch (error) {
     console.error('Update user failed:', error);
@@ -88,6 +89,7 @@ router.delete('/users/me', async (req: AuthRequest, res) => {
     const userId = req.dbUser!.id;
     await logAudit(userId, 'user.delete', 'users', String(userId));
     await db.delete(users).where(eq(users.id, userId));
+    invalidateUserCache(req.dbUser!.uid);
     res.json({ ok: true });
   } catch {
     res.status(500).json({ error: 'Could not delete account data.' });
@@ -753,6 +755,7 @@ router.patch('/admin/users/:id', requireAdmin, async (req: AuthRequest, res) => 
       return;
     }
 
+    invalidateUserCache(updated.uid);
     await logAudit(req.dbUser!.id, 'admin.user.update', 'users', String(targetId), updates);
     res.json({ user: toSafeUser(updated) });
   } catch {

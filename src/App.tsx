@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { Suspense, lazy, useEffect, useState, useCallback } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   auth,
@@ -12,27 +12,67 @@ import { useAppStore } from './store/useAppStore.ts';
 import { AuthScreen } from './components/AuthScreen.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
 import { TopBar } from './components/TopBar.tsx';
-import { MarkdownRenderer } from './components/MarkdownRenderer.tsx';
+import { MobileBottomNav } from './components/MobileBottomNav.tsx';
 import { SkeletonAppShell, SkeletonContentBlock } from './components/Skeleton.tsx';
-import { OverviewView } from './views/OverviewView.tsx';
-import { AnalyticsView } from './views/AnalyticsView.tsx';
-import { ChatView } from './views/ChatView.tsx';
-import { SearchChatsView } from './views/SearchChatsView.tsx';
-import { DocumentsView } from './views/DocumentsView.tsx';
-import { AgentsView } from './views/AgentsView.tsx';
-import { ModelsView } from './views/ModelsView.tsx';
-import { ResearchView } from './views/ResearchView.tsx';
-import { DataAnalysisView } from './views/DataAnalysisView.tsx';
-import { CodeAssistantView } from './views/CodeAssistantView.tsx';
-import { VisionView } from './views/VisionView.tsx';
-import { VoiceView } from './views/VoiceView.tsx';
-import { MeetingsView } from './views/MeetingsView.tsx';
-import { EducationView } from './views/EducationView.tsx';
-import { ProjectsView } from './views/ProjectsView.tsx';
-import { WorkspacesView } from './views/WorkspacesView.tsx';
-import { AdminView } from './views/AdminView.tsx';
-import { SettingsView } from './views/SettingsView.tsx';
 import type { ChatMessage, Conversation, DocumentItem, ProjectItem } from './types/app.ts';
+
+const MarkdownRenderer = lazy(() =>
+  import('./components/MarkdownRenderer.tsx').then((m) => ({ default: m.MarkdownRenderer })),
+);
+const OverviewView = lazy(() =>
+  import('./views/OverviewView.tsx').then((m) => ({ default: m.OverviewView })),
+);
+const AnalyticsView = lazy(() =>
+  import('./views/AnalyticsView.tsx').then((m) => ({ default: m.AnalyticsView })),
+);
+const ChatView = lazy(() =>
+  import('./views/ChatView.tsx').then((m) => ({ default: m.ChatView })),
+);
+const SearchChatsView = lazy(() =>
+  import('./views/SearchChatsView.tsx').then((m) => ({ default: m.SearchChatsView })),
+);
+const DocumentsView = lazy(() =>
+  import('./views/DocumentsView.tsx').then((m) => ({ default: m.DocumentsView })),
+);
+const AgentsView = lazy(() =>
+  import('./views/AgentsView.tsx').then((m) => ({ default: m.AgentsView })),
+);
+const ModelsView = lazy(() =>
+  import('./views/ModelsView.tsx').then((m) => ({ default: m.ModelsView })),
+);
+const ResearchView = lazy(() =>
+  import('./views/ResearchView.tsx').then((m) => ({ default: m.ResearchView })),
+);
+const DataAnalysisView = lazy(() =>
+  import('./views/DataAnalysisView.tsx').then((m) => ({ default: m.DataAnalysisView })),
+);
+const CodeAssistantView = lazy(() =>
+  import('./views/CodeAssistantView.tsx').then((m) => ({ default: m.CodeAssistantView })),
+);
+const VisionView = lazy(() =>
+  import('./views/VisionView.tsx').then((m) => ({ default: m.VisionView })),
+);
+const VoiceView = lazy(() =>
+  import('./views/VoiceView.tsx').then((m) => ({ default: m.VoiceView })),
+);
+const MeetingsView = lazy(() =>
+  import('./views/MeetingsView.tsx').then((m) => ({ default: m.MeetingsView })),
+);
+const EducationView = lazy(() =>
+  import('./views/EducationView.tsx').then((m) => ({ default: m.EducationView })),
+);
+const ProjectsView = lazy(() =>
+  import('./views/ProjectsView.tsx').then((m) => ({ default: m.ProjectsView })),
+);
+const WorkspacesView = lazy(() =>
+  import('./views/WorkspacesView.tsx').then((m) => ({ default: m.WorkspacesView })),
+);
+const AdminView = lazy(() =>
+  import('./views/AdminView.tsx').then((m) => ({ default: m.AdminView })),
+);
+const SettingsView = lazy(() =>
+  import('./views/SettingsView.tsx').then((m) => ({ default: m.SettingsView })),
+);
 
 function SharedConversationPage({ token }: { token: string }) {
   const [data, setData] = useState<{
@@ -73,7 +113,13 @@ function SharedConversationPage({ token }: { token: string }) {
                 : 'rounded-2xl border border-slate-200 bg-white p-5 dark:border-white/[0.08] dark:bg-[#141222]'
             }
           >
-            {m.role === 'user' ? m.content : <MarkdownRenderer content={m.content} />}
+            {m.role === 'user' ? (
+              m.content
+            ) : (
+              <Suspense fallback={<SkeletonContentBlock title="Formatting message..." />}>
+                <MarkdownRenderer content={m.content} />
+              </Suspense>
+            )}
           </div>
         ))}
       </div>
@@ -330,7 +376,7 @@ export default function App() {
           />
         )}
 
-        <main className="flex-1 overflow-y-auto">
+        <main className="min-h-0 min-w-0 max-w-full flex-1 overflow-y-auto">
           {bootstrapError && (
             <div
               role="alert"
@@ -346,61 +392,71 @@ export default function App() {
               </button>
             </div>
           )}
-          {activeSection === 'overview' && (
-            <OverviewView
-              conversations={conversations}
-              documents={documents}
-              onNewChat={handleNewChat}
-              onSelectConversation={openConversation}
-            />
-          )}
-          {activeSection === 'analytics' && <AnalyticsView />}
-          {activeSection === 'chat' && (
-            <ChatView
-              activeConversation={activeConversation}
-              messages={messages}
-              setMessages={setMessages}
-              onConversationCreated={(conv) => {
-                setConversations((prev) => [conv, ...prev.filter((x) => x.id !== conv.id)]);
-              }}
-              onRefreshConversations={refreshConversations}
-              onNewChat={handleNewChat}
-              documents={documents}
-              projects={projects}
-            />
-          )}
-          {activeSection === 'search' && (
-            <SearchChatsView onOpenConversation={openConversation} />
-          )}
-          {activeSection === 'documents' && (
-            <DocumentsView documents={documents} onRefresh={refreshDocuments} />
-          )}
-          {activeSection === 'agents' && <AgentsView />}
-          {activeSection === 'models' && <ModelsView />}
-          {activeSection === 'research' && <ResearchView />}
-          {activeSection === 'data' && <DataAnalysisView />}
-          {activeSection === 'code' && <CodeAssistantView />}
-          {activeSection === 'vision' && <VisionView />}
-          {activeSection === 'voice' && <VoiceView />}
-          {activeSection === 'meetings' && <MeetingsView />}
-          {activeSection === 'education' && <EducationView />}
-          {activeSection === 'projects' && (
-            <ProjectsView
-              projects={projects}
-              onRefresh={refreshProjects}
-              onStartChatWithProject={(projectId) => {
-                setActiveProjectId(projectId);
-                handleNewChat();
-                setActiveSection('chat');
-              }}
-            />
-          )}
-          {activeSection === 'workspaces' && <WorkspacesView />}
-          {activeSection === 'admin' && <AdminView />}
-          {activeSection === 'settings' && (
-            <SettingsView onProfileUpdated={() => loadBootstrapData()} />
-          )}
+          <Suspense
+            fallback={
+              <div className="mx-auto max-w-4xl p-4 sm:p-8">
+                <SkeletonContentBlock title="Loading view..." />
+              </div>
+            }
+          >
+            {activeSection === 'overview' && (
+              <OverviewView
+                conversations={conversations}
+                documents={documents}
+                onNewChat={handleNewChat}
+                onSelectConversation={openConversation}
+              />
+            )}
+            {activeSection === 'analytics' && <AnalyticsView />}
+            {activeSection === 'chat' && (
+              <ChatView
+                activeConversation={activeConversation}
+                messages={messages}
+                setMessages={setMessages}
+                onConversationCreated={(conv) => {
+                  setConversations((prev) => [conv, ...prev.filter((x) => x.id !== conv.id)]);
+                }}
+                onRefreshConversations={refreshConversations}
+                onNewChat={handleNewChat}
+                documents={documents}
+                projects={projects}
+              />
+            )}
+            {activeSection === 'search' && (
+              <SearchChatsView onOpenConversation={openConversation} />
+            )}
+            {activeSection === 'documents' && (
+              <DocumentsView documents={documents} onRefresh={refreshDocuments} />
+            )}
+            {activeSection === 'agents' && <AgentsView />}
+            {activeSection === 'models' && <ModelsView />}
+            {activeSection === 'research' && <ResearchView />}
+            {activeSection === 'data' && <DataAnalysisView />}
+            {activeSection === 'code' && <CodeAssistantView />}
+            {activeSection === 'vision' && <VisionView />}
+            {activeSection === 'voice' && <VoiceView />}
+            {activeSection === 'meetings' && <MeetingsView />}
+            {activeSection === 'education' && <EducationView />}
+            {activeSection === 'projects' && (
+              <ProjectsView
+                projects={projects}
+                onRefresh={refreshProjects}
+                onStartChatWithProject={(projectId) => {
+                  setActiveProjectId(projectId);
+                  handleNewChat();
+                  setActiveSection('chat');
+                }}
+              />
+            )}
+            {activeSection === 'workspaces' && <WorkspacesView />}
+            {activeSection === 'admin' && <AdminView />}
+            {activeSection === 'settings' && (
+              <SettingsView onProfileUpdated={() => loadBootstrapData()} />
+            )}
+          </Suspense>
         </main>
+
+        <MobileBottomNav />
       </div>
     </div>
   );

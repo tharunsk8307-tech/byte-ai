@@ -62,7 +62,7 @@ android {
         applicationId = "com.byteai.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 7
+        versionCode = 9
         versionName = "1.0.0"
 
         val escapedClientId = resolvedWebClientId.replace("\"", "\\\"")

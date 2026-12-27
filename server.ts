@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
+import zlib from 'zlib';
 import { createServer as createViteServer } from 'vite';
 import { eq, asc, and } from 'drizzle-orm';
 import { db } from './src/db/index.ts';
@@ -20,6 +21,72 @@ const PORT = Number(
     ? (process.env.PORT ?? 3000)
     : (process.env.DEFAULT_APP_PORT ?? 3000),
 );
+
+const COMPRESSIBLE_RE = /\.(?:js|mjs|css|html|json|svg|txt|xml|wasm)$/i;
+
+function staticGzipMiddleware(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+): void {
+  const accept = String(req.headers['accept-encoding'] || '');
+  if (!accept.includes('gzip')) {
+    next();
+    return;
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    next();
+    return;
+  }
+  if (req.path.startsWith('/api/')) {
+    next();
+    return;
+  }
+  const distDir = path.resolve(process.cwd(), 'dist');
+  const cleanPath = req.path === '/' ? '/index.html' : req.path;
+  if (!COMPRESSIBLE_RE.test(cleanPath)) {
+    next();
+    return;
+  }
+  const filePath = path.resolve(distDir, '.' + cleanPath);
+  if (!filePath.startsWith(distDir + path.sep) && filePath !== path.join(distDir, 'index.html')) {
+    next();
+    return;
+  }
+  fs.stat(filePath, (statErr, stats) => {
+    if (statErr || !stats.isFile() || stats.size < 1024) {
+      next();
+      return;
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    const mimeMap: Record<string, string> = {
+      '.js': 'application/javascript; charset=utf-8',
+      '.mjs': 'application/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.html': 'text/html; charset=utf-8',
+      '.json': 'application/json; charset=utf-8',
+      '.svg': 'image/svg+xml',
+      '.txt': 'text/plain; charset=utf-8',
+      '.xml': 'application/xml; charset=utf-8',
+      '.wasm': 'application/wasm',
+    };
+    res.setHeader('Content-Type', mimeMap[ext] ?? 'application/octet-stream');
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Vary', 'Accept-Encoding');
+    if (cleanPath.endsWith('index.html')) {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    } else if (cleanPath.startsWith('/assets/') && !cleanPath.startsWith('/assets/aistudio/')) {
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    } else {
+      res.setHeader('Cache-Control', 'public, max-age=604800');
+    }
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    fs.createReadStream(filePath).pipe(zlib.createGzip({ level: 6 })).pipe(res);
+  });
+}
 
 async function bootstrap() {
   const app = express();
@@ -101,13 +168,19 @@ async function bootstrap() {
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     if (fs.existsSync(distDir)) {
+      app.use(staticGzipMiddleware);
       app.use(
         express.static(distDir, {
           index: false,
           maxAge: '7d',
           setHeaders: (res, filePath) => {
-            if (filePath.endsWith('index.html')) {
+            const normalized = filePath.replace(/\\/g, '/');
+            if (normalized.endsWith('/index.html')) {
               res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            } else if (normalized.includes('/assets/') && !normalized.includes('/assets/aistudio/')) {
+              res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            } else if (/\.(png|jpe?g|webp|gif|ico|svg|woff2?)$/i.test(normalized)) {
+              res.setHeader('Cache-Control', 'public, max-age=604800');
             }
           },
         }),
