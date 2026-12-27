@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   build:
-    name: Assemble Debug APK
+    name: Build Signed Release APK
     runs-on: ubuntu-latest
 
     defaults:
@@ -31,28 +31,52 @@ jobs:
         with:
           gradle-version: '8.11.1'
 
-      - name: Check signing keystore
+      - name: Verify byteai.keystore and print SHA-1
         id: keystore
         run: |
-          if [ -f "../byteai.keystore" ] || [ -f "byteai.keystore" ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-            echo "Found byteai.keystore — building signed release APK."
+          if [ -f "../byteai.keystore" ]; then
+            KEYSTORE_PATH="../byteai.keystore"
+          elif [ -f "byteai.keystore" ]; then
+            KEYSTORE_PATH="byteai.keystore"
           else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::byteai.keystore not found in repo root. Falling back to debug APK."
+            echo "::error::byteai.keystore not found in repo root!"
+            exit 1
           fi
+          echo "KEYSTORE_PATH=${KEYSTORE_PATH}" >> "$GITHUB_ENV"
+          echo "Found keystore at: ${KEYSTORE_PATH}"
+          keytool -list -v -keystore "${KEYSTORE_PATH}" -alias byteai -storepass android | grep -E "Alias name:|SHA1:|SHA256:"
+          KEYSTORE_SHA1=$(keytool -list -v -keystore "${KEYSTORE_PATH}" -alias byteai -storepass android | awk -F': ' '/SHA1:/{gsub(/[[:space:]]/, "", $2); print toupper($2); exit}')
+          echo "KEYSTORE_SHA1=${KEYSTORE_SHA1}" >> "$GITHUB_ENV"
+          echo "Keystore alias 'byteai' SHA-1: ${KEYSTORE_SHA1}"
 
-      - name: Build signed APK
+      - name: Build signed release APK
         run: |
-          if [ "${{ steps.keystore.outputs.present }}" = "true" ]; then
-            gradle assembleRelease --stacktrace
-            APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          gradle assembleRelease --stacktrace
+          test -f app/build/outputs/apk/release/app-release.apk
+          echo "APK_PATH=android/app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_ENV"
+
+      - name: Verify APK signature and confirm SHA-1 matches byteai.keystore
+        run: |
+          APK_FILE="app/build/outputs/apk/release/app-release.apk"
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose --print-certs "$APK_FILE"
+            APK_SHA1=$("$APKSIGNER" verify --print-certs "$APK_FILE" | awk -F': ' '/certificate SHA-1 digest:/{gsub(/[[:space:]]/, "", $2); print toupper($2); exit}' | sed 's/../&:/g;s/:$//')
+            # Normalize both without colons for reliable comparison
+            APK_SHA1_RAW=$(echo "$APK_SHA1" | tr -d ':')
           else
-            gradle assembleDebug --stacktrace
-            APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+            keytool -printcert -jarfile "$APK_FILE"
+            APK_SHA1=$(keytool -printcert -jarfile "$APK_FILE" | awk -F': ' '/SHA1:/{gsub(/[[:space:]]/, "", $2); print toupper($2); exit}')
+            APK_SHA1_RAW=$(echo "$APK_SHA1" | tr -d ':')
           fi
-          echo "APK_PATH=android/${APK_PATH}" >> "$GITHUB_ENV"
-          keytool -printcert -jarfile "$APK_PATH" | grep -E "SHA1:|SHA256:" || true
+          KEYSTORE_SHA1_RAW=$(echo "$KEYSTORE_SHA1" | tr -d ':')
+          echo "APK SHA-1:      ${APK_SHA1}"
+          echo "Keystore SHA-1: ${KEYSTORE_SHA1}"
+          if [ -z "$APK_SHA1_RAW" ] || [ "$APK_SHA1_RAW" != "$KEYSTORE_SHA1_RAW" ]; then
+            echo "::error::APK signature SHA-1 does NOT match byteai.keystore (alias byteai)!"
+            exit 1
+          fi
+          echo "CONFIRMED: APK is signed with byteai.keystore (alias byteai)."
 
       - name: Upload ByteAI-apk artifact
         uses: actions/upload-artifact@v4

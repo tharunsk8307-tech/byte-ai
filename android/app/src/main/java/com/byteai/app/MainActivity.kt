@@ -58,7 +58,6 @@ import androidx.credentials.exceptions.GetCredentialProviderConfigurationExcepti
 import androidx.credentials.exceptions.GetCredentialUnsupportedException
 import androidx.credentials.exceptions.NoCredentialException
 import androidx.lifecycle.lifecycleScope
-import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenParsingException
@@ -675,12 +674,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun formatCredentialException(e: Throwable): String {
+        val className = e::class.java.simpleName.ifBlank { e.javaClass.name }
+        val credType = if (e is GetCredentialException) e.type else ""
+        val rawMsg = when (e) {
+            is GetCredentialException ->
+                e.errorMessage?.toString()?.takeIf { it.isNotBlank() }
+                    ?: e.message?.takeIf { it.isNotBlank() }
+            else -> e.message?.takeIf { it.isNotBlank() }
+        }
+        val causeMsg = e.cause?.let { cause ->
+            val cName = cause::class.java.simpleName.ifBlank { cause.javaClass.name }
+            val cText = cause.message?.takeIf { it.isNotBlank() }
+            if (cText != null) "$cName: $cText" else cName
+        }
+        return buildString {
+            append(className)
+            if (credType.isNotBlank()) append(" [").append(credType).append("]")
+            if (!rawMsg.isNullOrBlank()) append(": ").append(rawMsg)
+            if (!causeMsg.isNullOrBlank() && (rawMsg == null || !rawMsg.contains(causeMsg))) {
+                append(" (cause: ").append(causeMsg).append(")")
+            }
+        }
+    }
+
     private fun startNativeGoogleSignIn() {
         if (isGoogleSignInInProgress) return
-        val webClientId = getString(R.string.default_web_client_id).trim()
+        val webClientId = BuildConfig.GOOGLE_WEB_CLIENT_ID.trim()
         if (webClientId.isEmpty()) {
             deliverGoogleSignInError(
-                message = getString(R.string.google_signin_unavailable),
+                message = "Missing GOOGLE_WEB_CLIENT_ID (client_type 3 Web client ID).",
                 code = "native/missing-client-id",
                 showToast = true
             )
@@ -692,48 +715,46 @@ class MainActivity : AppCompatActivity() {
             try {
                 val idToken = requestGoogleIdToken(webClientId)
                 deliverGoogleSignInSuccess(idToken)
-            } catch (_: GetCredentialCancellationException) {
+            } catch (e: GetCredentialCancellationException) {
                 deliverGoogleSignInError(
-                    message = getString(R.string.google_signin_cancelled),
-                    code = "native/cancelled",
-                    showToast = false
+                    message = formatCredentialException(e),
+                    code = e.type.ifBlank { "GetCredentialCancellationException" },
+                    showToast = true
                 )
-            } catch (_: NoCredentialException) {
+            } catch (e: NoCredentialException) {
                 deliverGoogleSignInError(
-                    message = getString(R.string.google_signin_no_account),
-                    code = "native/no-credential",
+                    message = formatCredentialException(e),
+                    code = e.type.ifBlank { "NoCredentialException" },
                     showToast = true
                 )
             } catch (e: GetCredentialUnsupportedException) {
                 deliverGoogleSignInError(
-                    message = e.message ?: getString(R.string.google_signin_unavailable),
-                    code = "native/unsupported",
+                    message = formatCredentialException(e),
+                    code = e.type.ifBlank { "GetCredentialUnsupportedException" },
                     showToast = true
                 )
             } catch (e: GetCredentialProviderConfigurationException) {
                 deliverGoogleSignInError(
-                    message = e.message ?: getString(R.string.google_signin_unavailable),
-                    code = "native/provider-error",
+                    message = formatCredentialException(e),
+                    code = e.type.ifBlank { "GetCredentialProviderConfigurationException" },
                     showToast = true
                 )
             } catch (e: GoogleIdTokenParsingException) {
                 deliverGoogleSignInError(
-                    message = getString(R.string.google_signin_failed, e.message ?: "Invalid token"),
-                    code = "native/token-parse-error",
+                    message = formatCredentialException(e),
+                    code = "GoogleIdTokenParsingException",
                     showToast = true
                 )
             } catch (e: GetCredentialException) {
-                val detail = e.errorMessage?.toString() ?: e.message ?: "Unknown credential error"
                 deliverGoogleSignInError(
-                    message = getString(R.string.google_signin_failed, detail),
-                    code = "native/credential-error",
+                    message = formatCredentialException(e),
+                    code = e.type.ifBlank { e::class.java.simpleName },
                     showToast = true
                 )
-            } catch (e: Exception) {
-                val detail = e.message ?: "Unexpected error"
+            } catch (e: Throwable) {
                 deliverGoogleSignInError(
-                    message = getString(R.string.google_signin_failed, detail),
-                    code = "native/error",
+                    message = formatCredentialException(e),
+                    code = e::class.java.simpleName,
                     showToast = true
                 )
             } finally {
@@ -744,38 +765,14 @@ class MainActivity : AppCompatActivity() {
 
     private suspend fun requestGoogleIdToken(webClientId: String): String {
         val signInWithGoogleOption = GetSignInWithGoogleOption.Builder(webClientId).build()
-        val primaryRequest = GetCredentialRequest.Builder()
+        val request = GetCredentialRequest.Builder()
             .addCredentialOption(signInWithGoogleOption)
             .build()
 
-        val result = try {
-            credentialManager.getCredential(
-                request = primaryRequest,
-                context = this@MainActivity
-            )
-        } catch (primaryError: GetCredentialException) {
-            if (primaryError is GetCredentialCancellationException) {
-                throw primaryError
-            }
-            if (primaryError is GetCredentialUnsupportedException ||
-                primaryError is NoCredentialException
-            ) {
-                val googleIdOption = GetGoogleIdOption.Builder()
-                    .setFilterByAuthorizedAccounts(false)
-                    .setServerClientId(webClientId)
-                    .setAutoSelectEnabled(false)
-                    .build()
-                val fallbackRequest = GetCredentialRequest.Builder()
-                    .addCredentialOption(googleIdOption)
-                    .build()
-                credentialManager.getCredential(
-                    request = fallbackRequest,
-                    context = this@MainActivity
-                )
-            } else {
-                throw primaryError
-            }
-        }
+        val result = credentialManager.getCredential(
+            request = request,
+            context = this@MainActivity
+        )
 
         val credential = result.credential
         if (credential is CustomCredential &&

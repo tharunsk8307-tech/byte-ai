@@ -99,9 +99,13 @@ function wasRedirectPending(): boolean {
   }
 }
 
+export function hasNativeAndroidBridgeObject(): boolean {
+  return typeof window !== 'undefined' && window.ByteAIAndroid != null;
+}
+
 export function hasNativeGoogleBridge(): boolean {
   return (
-    typeof window !== 'undefined' &&
+    hasNativeAndroidBridgeObject() &&
     typeof window.ByteAIAndroid?.signInWithGoogle === 'function'
   );
 }
@@ -143,14 +147,18 @@ export function formatFirebaseAuthError(err: unknown): string {
     case 'auth/invalid-api-key':
     case 'auth/app-not-authorized':
       return `Firebase app configuration error (${code}). Check your Firebase project settings.`;
-    case 'native/cancelled':
-      return 'Google sign-in was cancelled.';
     default:
-      return code ? `${rawMessage} (${code})` : rawMessage;
+      if (!code) return rawMessage;
+      return rawMessage.includes(code) ? rawMessage : `${rawMessage} (${code})`;
   }
 }
 
 export async function signInWithGoogleRedirect(): Promise<void> {
+  if (hasNativeAndroidBridgeObject()) {
+    throw new Error(
+      'Browser redirect sign-in is disabled inside the ByteAI Android app. Use native Google Sign-In.',
+    );
+  }
   if (!auth) {
     throw new Error(firebaseInitError || 'Google sign-in is unavailable on this browser.');
   }
@@ -244,7 +252,12 @@ export async function signInWithGoogle(): Promise<{ redirected: boolean }> {
   if (!auth) {
     throw new Error(firebaseInitError || 'Google sign-in is unavailable on this browser.');
   }
-  if (hasNativeGoogleBridge()) {
+  if (hasNativeAndroidBridgeObject()) {
+    if (typeof window.ByteAIAndroid?.signInWithGoogle !== 'function') {
+      throw new Error(
+        'Native Android bridge (window.ByteAIAndroid) is present, but signInWithGoogle() is missing. Please update the ByteAI app.',
+      );
+    }
     await signInWithNativeGoogleBridge();
     return { redirected: false };
   }
@@ -275,7 +288,7 @@ export async function resolveGoogleRedirectResult(): Promise<{
   error: string | null;
 }> {
   if (!auth) return { user: null, error: null };
-  if (hasNativeGoogleBridge()) {
+  if (hasNativeAndroidBridgeObject()) {
     return { user: auth.currentUser ?? null, error: null };
   }
   const hadPending = wasRedirectPending();

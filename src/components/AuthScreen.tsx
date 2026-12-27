@@ -16,7 +16,7 @@ import {
   auth,
   formatFirebaseAuthError,
   getFirebaseErrorCode,
-  hasNativeGoogleBridge,
+  hasNativeAndroidBridgeObject,
   isEmbeddedWebView,
   setLocalSessionToken,
   signInWithGoogle,
@@ -84,7 +84,7 @@ export function AuthScreen({ onLocalAuthSuccess, initialError = null }: AuthScre
       const code = getFirebaseErrorCode(err);
       setError(formatFirebaseAuthError(err));
       if (
-        !hasNativeGoogleBridge() &&
+        !hasNativeAndroidBridgeObject() &&
         !isEmbeddedWebView() &&
         code !== 'auth/unauthorized-domain' &&
         code !== 'auth/operation-not-allowed'
@@ -97,6 +97,10 @@ export function AuthScreen({ onLocalAuthSuccess, initialError = null }: AuthScre
   };
 
   const handleGoogleRedirectSignIn = async () => {
+    if (hasNativeAndroidBridgeObject()) {
+      await handleGoogleSignIn();
+      return;
+    }
     setError(null);
     setNotice('Redirecting to Google sign-in…');
     setGoogleLoading(true);
