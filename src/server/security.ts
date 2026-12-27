@@ -1,6 +1,17 @@
 import type { Request, Response, NextFunction } from 'express';
 
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+const MAX_RATE_BUCKETS = 10_000;
+
+function pruneExpiredBuckets(now: number): void {
+  for (const [k, v] of rateBuckets) {
+    if (now > v.resetAt) {
+      rateBuckets.delete(k);
+    }
+  }
+}
+
+setInterval(() => pruneExpiredBuckets(Date.now()), 60_000).unref();
 
 export function rateLimit(maxRequests = 90, windowMs = 60_000) {
   return (req: Request, res: Response, next: NextFunction): void => {
@@ -9,19 +20,37 @@ export function rateLimit(maxRequests = 90, windowMs = 60_000) {
       req.ip ??
       'anonymous';
     const now = Date.now();
+    if (rateBuckets.size >= MAX_RATE_BUCKETS) {
+      pruneExpiredBuckets(now);
+    }
     const bucket = rateBuckets.get(key);
     if (!bucket || now > bucket.resetAt) {
-      rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      const resetAt = now + windowMs;
+      rateBuckets.set(key, { count: 1, resetAt });
+      res.setHeader('X-RateLimit-Limit', String(maxRequests));
+      res.setHeader('X-RateLimit-Remaining', String(Math.max(0, maxRequests - 1)));
+      res.setHeader('X-RateLimit-Reset', String(Math.ceil(resetAt / 1000)));
       next();
       return;
     }
+    const resetEpoch = Math.ceil(bucket.resetAt / 1000);
+    res.setHeader('X-RateLimit-Limit', String(maxRequests));
+    res.setHeader('X-RateLimit-Reset', String(resetEpoch));
     if (bucket.count >= maxRequests) {
+      const retryAfter = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+      res.setHeader('X-RateLimit-Remaining', '0');
+      res.setHeader('Retry-After', String(retryAfter));
       res.status(429).json({
         error: 'Rate limit exceeded. Please wait a moment before sending another request.',
+        limitType: 'rpm',
+        limit: maxRequests,
+        used: bucket.count,
+        retryAfterSeconds: retryAfter,
       });
       return;
     }
     bucket.count += 1;
+    res.setHeader('X-RateLimit-Remaining', String(Math.max(0, maxRequests - bucket.count)));
     next();
   };
 }

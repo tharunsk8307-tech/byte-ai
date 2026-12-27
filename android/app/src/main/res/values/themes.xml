@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.ByteAI" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/byte_primary</item>
+        <item name="colorSecondary">@color/byte_accent</item>
+        <item name="android:windowBackground">@color/byte_background</item>
+        <item name="android:statusBarColor">@color/byte_background</item>
+        <item name="android:navigationBarColor">@color/byte_background</item>
+    </style>
+
+    <style name="Theme.ByteAI.Splash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/byte_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_splash_logo</item>
+        <item name="postSplashScreenTheme">@style/Theme.ByteAI</item>
+    </style>
+</resources>

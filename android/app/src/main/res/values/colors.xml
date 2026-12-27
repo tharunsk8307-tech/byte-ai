@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="byte_background">#06132D</color>
+    <color name="byte_surface">#0F2147</color>
+    <color name="byte_primary">#1D63FF</color>
+    <color name="byte_accent">#6C3BFF</color>
+    <color name="byte_text_primary">#F8FAFC</color>
+    <color name="byte_text_secondary">#94A3B8</color>
+    <color name="byte_progress_track">#162B57</color>
+    <color name="byte_white">#FFFFFF</color>
+</resources>

@@ -11,6 +11,7 @@ import chatRouter from './src/server/routes/chat.ts';
 import knowledgeRouter from './src/server/routes/knowledge.ts';
 import modulesRouter from './src/server/routes/modules.ts';
 import platformRouter from './src/server/routes/platform.ts';
+import adminQuotasRouter from './src/server/routes/adminQuotas.ts';
 import authRouter from './src/server/routes/auth.ts';
 
 const isProduction = process.env.NODE_ENV === 'production';
@@ -83,6 +84,7 @@ async function bootstrap() {
   apiV1.use(knowledgeRouter);
   apiV1.use(modulesRouter);
   apiV1.use(platformRouter);
+  apiV1.use(adminQuotasRouter);
   app.use('/api/v1', apiV1);
 
   if (!isProduction) {

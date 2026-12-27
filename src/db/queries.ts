@@ -145,10 +145,12 @@ export async function recordUsage(
   inputTokens: number,
   outputTokens: number,
   provider = 'gemini',
+  workspaceId: number | null = null,
 ) {
   try {
     await db.insert(usageRecords).values({
       userId,
+      workspaceId: workspaceId ?? null,
       model,
       provider,
       feature,

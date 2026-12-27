@@ -14,6 +14,7 @@ import {
 } from '../gemini.ts';
 import { ALLOWED_DOC_MIMES, sanitizeApiError } from '../security.ts';
 import { estimateTokenCount, logAudit, recordUsage } from '../../db/queries.ts';
+import { enforceRateLimitAndQuota } from '../quotas.ts';
 
 const router = Router();
 router.use(requireAuth);
@@ -50,7 +51,7 @@ router.get('/documents', async (req: AuthRequest, res) => {
   }
 });
 
-router.post('/documents', upload.single('file'), async (req: AuthRequest, res) => {
+router.post('/documents', enforceRateLimitAndQuota({ feature: 'rag_upload' }), upload.single('file'), async (req: AuthRequest, res) => {
   try {
     const userId = req.dbUser!.id;
     const collectionName =
@@ -189,6 +190,8 @@ router.post('/documents', upload.single('file'), async (req: AuthRequest, res) =
       'rag',
       estimateTokenCount(extractedText.slice(0, 30000)),
       0,
+      'gemini',
+      req.resolvedWorkspaceId ?? null,
     );
     await logAudit(userId, 'document.upload', 'documents', String(createdDoc.id), {
       title,
@@ -243,7 +246,7 @@ const ragQuerySchema = z.object({
   compareMode: z.boolean().optional(),
 });
 
-router.post('/rag/query', async (req: AuthRequest, res) => {
+router.post('/rag/query', enforceRateLimitAndQuota({ feature: 'rag_query' }), async (req: AuthRequest, res) => {
   try {
     const parsed = ragQuerySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -333,6 +336,8 @@ router.post('/rag/query', async (req: AuthRequest, res) => {
       'rag',
       estimateTokenCount(query + passages),
       estimateTokenCount(answer),
+      'gemini',
+      req.resolvedWorkspaceId ?? null,
     );
 
     res.json({

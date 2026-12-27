@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ByteAI</string>
+    <string name="offline_title">You\'re offline</string>
+    <string name="offline_message">Check your internet connection and tap Retry to reconnect to ByteAI.</string>
+    <string name="retry_button">Retry</string>
+    <string name="mic_denied_message">Microphone permission is required for voice features.</string>
+    <string name="download_started">Downloading %1$s…</string>
+    <string name="download_failed">Unable to start download.</string>
+    <string name="download_saved">Saved %1$s to Downloads.</string>
+    <string name="download_unsupported">This download type is not supported.</string>
+    <string name="external_link_error">No app found to open this link.</string>
+    <string name="file_picker_error">No file picker app found on this device.</string>
+</resources>

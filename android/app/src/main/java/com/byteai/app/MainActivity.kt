@@ -1,0 +1,642 @@
+package com.byteai.app
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.DownloadManager
+import android.content.ActivityNotFoundException
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.Message
+import android.provider.MediaStore
+import android.util.Base64
+import android.view.View
+import android.webkit.CookieManager
+import android.webkit.MimeTypeMap
+import android.webkit.PermissionRequest
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.google.android.material.button.MaterialButton
+import java.io.File
+import java.io.FileOutputStream
+
+class MainActivity : AppCompatActivity() {
+
+    companion object {
+        private const val HOME_URL = "https://byte-ai.ai.studio/"
+        private const val ALLOWED_HOST = "byte-ai.ai.studio"
+        private const val MAX_SPLASH_MS = 1800L
+        private const val MAX_DATA_DOWNLOAD_BYTES = 25 * 1024 * 1024
+        private val EXTERNAL_SCHEMES = setOf("http", "https", "mailto", "tel", "sms")
+    }
+
+    private lateinit var rootContainer: View
+    private lateinit var webView: WebView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var offlineContainer: LinearLayout
+    private lateinit var retryButton: MaterialButton
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var keepSplashOnScreen = true
+    private var mainFrameLoadFailed = false
+
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingAudioPermissionRequest: PermissionRequest? = null
+    private var pendingDownload: PendingDownload? = null
+
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallbackRegistered = false
+
+    private data class PendingDownload(
+        val url: String,
+        val userAgent: String,
+        val contentDisposition: String,
+        val mimeType: String
+    )
+
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val callback = filePathCallback
+        filePathCallback = null
+        if (callback == null) return@registerForActivityResult
+
+        if (result.resultCode != Activity.RESULT_OK) {
+            callback.onReceiveValue(null)
+            return@registerForActivityResult
+        }
+
+        val data = result.data
+        val uris: Array<Uri>? = when {
+            data?.clipData != null -> {
+                val clip = data.clipData!!
+                Array(clip.itemCount) { index -> clip.getItemAt(index).uri }
+            }
+            data?.data != null -> arrayOf(data.data!!)
+            else -> null
+        }
+        callback.onReceiveValue(uris)
+    }
+
+    private val micPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val request = pendingAudioPermissionRequest
+        pendingAudioPermissionRequest = null
+        if (request == null) return@registerForActivityResult
+
+        if (granted && isAllowedOrigin(request.origin)) {
+            request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+        } else {
+            request.deny()
+            if (!granted) {
+                Toast.makeText(this, R.string.mic_denied_message, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private val storagePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val download = pendingDownload
+        pendingDownload = null
+        if (download != null && granted) {
+            if (download.url.startsWith("data:", ignoreCase = true)) {
+                saveDataUriDownload(download)
+            } else {
+                executeDownload(download)
+            }
+        } else if (download != null) {
+            Toast.makeText(this, R.string.download_failed, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            mainHandler.post {
+                if (offlineContainer.visibility == View.VISIBLE && webView.url.isNullOrBlank()) {
+                    retryConnection()
+                }
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        val splashScreen = installSplashScreen()
+        splashScreen.setKeepOnScreenCondition { keepSplashOnScreen }
+
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContentView(R.layout.activity_main)
+
+        rootContainer = findViewById(R.id.rootContainer)
+        webView = findViewById(R.id.webView)
+        progressBar = findViewById(R.id.progressBar)
+        offlineContainer = findViewById(R.id.offlineContainer)
+        retryButton = findViewById(R.id.retryButton)
+
+        WindowInsetsControllerCompat(window, rootContainer).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
+            )
+            view.setPadding(insets.left, insets.top, insets.right, insets.bottom)
+            windowInsets
+        }
+
+        mainHandler.postDelayed({ keepSplashOnScreen = false }, MAX_SPLASH_MS)
+
+        setupWebView()
+        setupBackNavigation()
+        registerNetworkCallback()
+
+        retryButton.setOnClickListener { retryConnection() }
+
+        if (savedInstanceState != null) {
+            webView.restoreState(savedInstanceState)
+        } else if (hasInternetConnection()) {
+            showWebView()
+            webView.loadUrl(HOME_URL)
+        } else {
+            keepSplashOnScreen = false
+            showOfflineScreen()
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun setupWebView() {
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            allowFileAccess = false
+            allowContentAccess = true
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            mediaPlaybackRequiresUserGesture = false
+            loadWithOverviewMode = true
+            useWideViewPort = true
+            setSupportMultipleWindows(true)
+            javaScriptCanOpenWindowsAutomatically = false
+            setSupportZoom(true)
+            builtInZoomControls = true
+            displayZoomControls = false
+            cacheMode = WebSettings.LOAD_DEFAULT
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                safeBrowsingEnabled = true
+            }
+        }
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean {
+                val uri = request?.url ?: return false
+                if (isAllowedOrigin(uri)) {
+                    return false
+                }
+                val scheme = uri.scheme?.lowercase() ?: return true
+                if (scheme in EXTERNAL_SCHEMES) {
+                    openExternalUrl(uri)
+                }
+                return true
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                mainFrameLoadFailed = false
+                progressBar.visibility = View.VISIBLE
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                progressBar.visibility = View.GONE
+                keepSplashOnScreen = false
+                CookieManager.getInstance().flush()
+                if (!mainFrameLoadFailed && hasInternetConnection()) {
+                    showWebView()
+                }
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame == true) {
+                    mainFrameLoadFailed = true
+                    progressBar.visibility = View.GONE
+                    keepSplashOnScreen = false
+                    showOfflineScreen()
+                }
+            }
+        }
+
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                super.onProgressChanged(view, newProgress)
+                if (newProgress in 1..99) {
+                    progressBar.visibility = View.VISIBLE
+                    progressBar.progress = newProgress
+                } else {
+                    progressBar.visibility = View.GONE
+                }
+            }
+
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                this@MainActivity.filePathCallback?.onReceiveValue(null)
+                this@MainActivity.filePathCallback = filePathCallback
+
+                val allowMultiple =
+                    fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                val acceptTypes = fileChooserParams?.acceptTypes
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotEmpty() }
+                    ?: emptyList()
+
+                val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
+                    if (acceptTypes.isEmpty()) {
+                        type = "*/*"
+                    } else if (acceptTypes.size == 1) {
+                        type = acceptTypes[0]
+                    } else {
+                        type = "*/*"
+                        putExtra(Intent.EXTRA_MIME_TYPES, acceptTypes.toTypedArray())
+                    }
+                }
+
+                return try {
+                    fileChooserLauncher.launch(Intent.createChooser(intent, null))
+                    true
+                } catch (_: ActivityNotFoundException) {
+                    this@MainActivity.filePathCallback?.onReceiveValue(null)
+                    this@MainActivity.filePathCallback = null
+                    Toast.makeText(
+                        this@MainActivity,
+                        R.string.file_picker_error,
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    false
+                }
+            }
+
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                if (request == null) return
+
+                val wantsAudio = request.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                if (!wantsAudio || !isAllowedOrigin(request.origin)) {
+                    request.deny()
+                    return
+                }
+
+                if (ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                ) {
+                    request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                } else {
+                    pendingAudioPermissionRequest?.deny()
+                    pendingAudioPermissionRequest = request
+                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            }
+
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message?
+            ): Boolean {
+                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                val tempWebView = WebView(this@MainActivity)
+                tempWebView.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        popupView: WebView?,
+                        request: WebResourceRequest?
+                    ): Boolean {
+                        val targetUri = request?.url
+                        if (targetUri != null) {
+                            if (isAllowedOrigin(targetUri)) {
+                                webView.loadUrl(targetUri.toString())
+                            } else if (targetUri.scheme?.lowercase() in EXTERNAL_SCHEMES) {
+                                openExternalUrl(targetUri)
+                            }
+                        }
+                        popupView?.destroy()
+                        return true
+                    }
+                }
+                transport.webView = tempWebView
+                resultMsg.sendToTarget()
+                return true
+            }
+        }
+
+        webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+            if (url.isNullOrBlank()) return@setDownloadListener
+
+            val download = PendingDownload(
+                url = url,
+                userAgent = userAgent ?: "",
+                contentDisposition = contentDisposition ?: "",
+                mimeType = mimeType ?: "application/octet-stream"
+            )
+
+            if (url.startsWith("data:", ignoreCase = true)) {
+                saveDataUriDownload(download)
+                return@setDownloadListener
+            }
+
+            val parsed = Uri.parse(url)
+            val scheme = parsed.scheme?.lowercase()
+            if (scheme != "https" && scheme != "http") {
+                Toast.makeText(this, R.string.download_unsupported, Toast.LENGTH_SHORT).show()
+                return@setDownloadListener
+            }
+
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+                ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                pendingDownload = download
+                storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                return@setDownloadListener
+            }
+
+            executeDownload(download)
+        }
+    }
+
+    private fun executeDownload(download: PendingDownload) {
+        try {
+            val fileName = sanitizeFileName(
+                URLUtil.guessFileName(
+                    download.url,
+                    download.contentDisposition,
+                    download.mimeType
+                )
+            )
+            val request = DownloadManager.Request(Uri.parse(download.url)).apply {
+                setMimeType(download.mimeType)
+                val cookies = CookieManager.getInstance().getCookie(download.url)
+                if (!cookies.isNullOrEmpty()) {
+                    addRequestHeader("Cookie", cookies)
+                }
+                if (download.userAgent.isNotEmpty()) {
+                    addRequestHeader("User-Agent", download.userAgent)
+                }
+                setTitle(fileName)
+                setDescription(getString(R.string.download_started, fileName))
+                setNotificationVisibility(
+                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+                )
+                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+            }
+
+            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            dm.enqueue(request)
+            Toast.makeText(
+                this,
+                getString(R.string.download_started, fileName),
+                Toast.LENGTH_SHORT
+            ).show()
+        } catch (_: Exception) {
+            Toast.makeText(this, R.string.download_failed, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun saveDataUriDownload(download: PendingDownload) {
+        try {
+            val commaIndex = download.url.indexOf(',')
+            if (commaIndex == -1) {
+                Toast.makeText(this, R.string.download_unsupported, Toast.LENGTH_SHORT).show()
+                return
+            }
+            val header = download.url.substring(5, commaIndex)
+            if (!header.contains(";base64", ignoreCase = true)) {
+                Toast.makeText(this, R.string.download_unsupported, Toast.LENGTH_SHORT).show()
+                return
+            }
+            val mimeType = header.substringBefore(';').ifBlank { download.mimeType }
+            val encodedPayload = download.url.substring(commaIndex + 1)
+            val bytes = Base64.decode(encodedPayload, Base64.DEFAULT)
+            if (bytes.size > MAX_DATA_DOWNLOAD_BYTES) {
+                Toast.makeText(this, R.string.download_failed, Toast.LENGTH_SHORT).show()
+                return
+            }
+
+            val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "bin"
+            val rawName = URLUtil.guessFileName(
+                "https://$ALLOWED_HOST/download.$ext",
+                download.contentDisposition,
+                mimeType
+            )
+            val fileName = sanitizeFileName(rawName)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = contentResolver.insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    values
+                ) ?: throw IllegalStateException("MediaStore insert returned null")
+
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(bytes)
+                }
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+            } else {
+                if (ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.WRITE_EXTERNAL_STORAGE
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    pendingDownload = download
+                    storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    return
+                }
+                @Suppress("DEPRECATION")
+                val downloadsDir =
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                if (!downloadsDir.exists()) downloadsDir.mkdirs()
+                val file = File(downloadsDir, fileName)
+                FileOutputStream(file).use { out -> out.write(bytes) }
+            }
+
+            Toast.makeText(
+                this,
+                getString(R.string.download_saved, fileName),
+                Toast.LENGTH_SHORT
+            ).show()
+        } catch (_: Exception) {
+            Toast.makeText(this, R.string.download_failed, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun sanitizeFileName(rawName: String): String {
+        val base = rawName.substringAfterLast('/').substringAfterLast('\\')
+            .replace(Regex("[\\r\\n\\t\"'<>|:*?]"), "_")
+            .trim('.', ' ')
+        return base.ifEmpty { "byteai-download" }.take(120)
+    }
+
+    private fun isAllowedOrigin(uri: Uri?): Boolean {
+        if (uri == null) return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        val host = uri.host?.lowercase() ?: return false
+        val port = uri.port
+        return scheme == "https" && host == ALLOWED_HOST && (port == -1 || port == 443)
+    }
+
+    private fun openExternalUrl(uri: Uri) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+            }
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, R.string.external_link_error, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun setupBackNavigation() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (webView.canGoBack() && offlineContainer.visibility != View.VISIBLE) {
+                    webView.goBack()
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
+    }
+
+    private fun hasInternetConnection(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val activeNetwork = cm.activeNetwork ?: return false
+        val capabilities = cm.getNetworkCapabilities(activeNetwork) ?: return false
+        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    private fun registerNetworkCallback() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        connectivityManager = cm
+        try {
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(request, networkCallback)
+            networkCallbackRegistered = true
+        } catch (_: Exception) {
+            networkCallbackRegistered = false
+        }
+    }
+
+    private fun retryConnection() {
+        if (!hasInternetConnection()) {
+            showOfflineScreen()
+            return
+        }
+        mainFrameLoadFailed = false
+        showWebView()
+        progressBar.visibility = View.VISIBLE
+        if (webView.url.isNullOrBlank()) {
+            webView.loadUrl(HOME_URL)
+        } else {
+            webView.reload()
+        }
+    }
+
+    private fun showWebView() {
+        offlineContainer.visibility = View.GONE
+        webView.visibility = View.VISIBLE
+    }
+
+    private fun showOfflineScreen() {
+        webView.visibility = View.GONE
+        offlineContainer.visibility = View.VISIBLE
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        webView.saveState(outState)
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
+        if (networkCallbackRegistered) {
+            try {
+                connectivityManager?.unregisterNetworkCallback(networkCallback)
+            } catch (_: Exception) {
+                // Ignore if already unregistered
+            }
+            networkCallbackRegistered = false
+        }
+        pendingAudioPermissionRequest?.deny()
+        pendingAudioPermissionRequest = null
+        filePathCallback?.onReceiveValue(null)
+        filePathCallback = null
+
+        webView.stopLoading()
+        (webView.parent as? android.view.ViewGroup)?.removeView(webView)
+        webView.destroy()
+        super.onDestroy()
+    }
+}

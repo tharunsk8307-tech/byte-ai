@@ -24,6 +24,7 @@ export interface DbUserRecord {
 export interface AuthRequest extends Request {
   firebaseUser?: DecodedIdToken;
   dbUser?: DbUserRecord;
+  resolvedWorkspaceId?: number | null;
 }
 
 export const requireAuth = async (

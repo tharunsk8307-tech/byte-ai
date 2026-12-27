@@ -328,6 +328,7 @@ export const usageRecords = pgTable(
     userId: integer('user_id')
       .references(() => users.id, { onDelete: 'cascade' })
       .notNull(),
+    workspaceId: integer('workspace_id').references(() => workspaces.id, { onDelete: 'set null' }),
     model: text('model').notNull(),
     provider: text('provider').notNull().default('gemini'),
     feature: text('feature').notNull(), // 'chat' | 'rag' | 'agent' | 'research' | 'code' | 'vision' | 'voice' | 'meeting' | 'education'
@@ -336,7 +337,56 @@ export const usageRecords = pgTable(
     estimatedCostUsd: real('estimated_cost_usd').notNull().default(0),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
-  (table) => [index('usage_user_created_idx').on(table.userId, table.createdAt)],
+  (table) => [
+    index('usage_user_created_idx').on(table.userId, table.createdAt),
+    index('usage_ws_created_idx').on(table.workspaceId, table.createdAt),
+  ],
+);
+
+export const quotaPolicies = pgTable(
+  'quota_policies',
+  {
+    id: serial('id').primaryKey(),
+    scopeType: text('scope_type').notNull(), // 'plan' | 'user' | 'workspace'
+    scopeKey: text('scope_key').notNull().unique(), // 'plan:free' | 'user:<id>' | 'workspace:<id>'
+    userId: integer('user_id').references(() => users.id, { onDelete: 'cascade' }),
+    workspaceId: integer('workspace_id').references(() => workspaces.id, { onDelete: 'cascade' }),
+    requestsPerMinute: integer('requests_per_minute').notNull().default(30),
+    dailyRequestLimit: integer('daily_request_limit').notNull().default(200),
+    monthlyTokenLimit: integer('monthly_token_limit').notNull().default(500000),
+    monthlyCostLimitUsd: real('monthly_cost_limit_usd').notNull().default(10),
+    enabled: boolean('enabled').notNull().default(true),
+    dailyResetAt: timestamp('daily_reset_at'),
+    monthlyResetAt: timestamp('monthly_reset_at'),
+    notes: text('notes').notNull().default(''),
+    updatedBy: integer('updated_by').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('quota_policies_scope_idx').on(table.scopeType, table.userId, table.workspaceId),
+  ],
+);
+
+export const rateLimitEvents = pgTable(
+  'rate_limit_events',
+  {
+    id: serial('id').primaryKey(),
+    scopeType: text('scope_type').notNull(), // 'user' | 'workspace'
+    scopeId: integer('scope_id').notNull(),
+    userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
+    workspaceId: integer('workspace_id').references(() => workspaces.id, { onDelete: 'set null' }),
+    route: text('route').notNull(),
+    limitType: text('limit_type').notNull(), // 'rpm' | 'daily_requests' | 'monthly_tokens' | 'monthly_cost'
+    limitValue: real('limit_value').notNull(),
+    usedValue: real('used_value').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('rl_events_created_idx').on(table.createdAt),
+    index('rl_events_user_idx').on(table.userId, table.createdAt),
+    index('rl_events_ws_idx').on(table.workspaceId, table.createdAt),
+  ],
 );
 
 export const auditLogs = pgTable(

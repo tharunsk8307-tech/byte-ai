@@ -37,6 +37,7 @@ import {
 } from '../ollama.ts';
 import { estimateTokenCount, logAudit, recordUsage } from '../../db/queries.ts';
 import { sanitizeApiError } from '../security.ts';
+import { enforceRateLimitAndQuota } from '../quotas.ts';
 
 const router = Router();
 router.use(requireAuth);
@@ -390,7 +391,7 @@ const streamChatSchema = z.object({
   editMessageId: z.number().int().positive().optional(),
 });
 
-router.post('/chat/stream', async (req: AuthRequest, res) => {
+router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async (req: AuthRequest, res) => {
   const parsed = streamChatSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid chat request payload.' });
@@ -953,6 +954,7 @@ router.post('/chat/stream', async (req: AuthRequest, res) => {
       inputTokens,
       outputTokens,
       effectiveProvider,
+      req.resolvedWorkspaceId ?? null,
     );
     await db
       .update(conversations)

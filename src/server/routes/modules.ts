@@ -35,6 +35,7 @@ import {
   isAiHordeConfigured,
   startAiHordeImageJob,
 } from '../horde.ts';
+import { enforceRateLimitAndQuota } from '../quotas.ts';
 
 const router = Router();
 router.use(requireAuth);
@@ -145,7 +146,7 @@ router.delete('/agents/:id', async (req: AuthRequest, res) => {
   }
 });
 
-router.post('/agents/:id/run', async (req: AuthRequest, res) => {
+router.post('/agents/:id/run', enforceRateLimitAndQuota({ feature: 'agent' }), async (req: AuthRequest, res) => {
   try {
     await ensureBuiltInAgents();
     const agentId = Number(req.params.id);
@@ -289,7 +290,7 @@ router.post('/agents/:id/run', async (req: AuthRequest, res) => {
       })
       .returning();
 
-    await recordUsage(userId, 'gemini-helium', 'agent', estimateTokenCount(promptText), estimateTokenCount(output));
+    await recordUsage(userId, 'gemini-helium', 'agent', estimateTokenCount(promptText), estimateTokenCount(output), 'gemini', req.resolvedWorkspaceId ?? null);
     await logAudit(userId, 'agent.run', 'agent_runs', String(run.id), { agent: agent.name, status: finalStatus });
 
     res.status(201).json({ run });
@@ -358,7 +359,7 @@ router.get('/research', async (req: AuthRequest, res) => {
   }
 });
 
-router.post('/research', async (req: AuthRequest, res) => {
+router.post('/research', enforceRateLimitAndQuota({ feature: 'research' }), async (req: AuthRequest, res) => {
   try {
     const schema = z.object({
       query: z.string().min(4).max(1500),
@@ -411,7 +412,7 @@ router.post('/research', async (req: AuthRequest, res) => {
       })
       .returning();
 
-    await recordUsage(req.dbUser!.id, 'gemini-helium', 'research', estimateTokenCount(query), estimateTokenCount(content));
+    await recordUsage(req.dbUser!.id, 'gemini-helium', 'research', estimateTokenCount(query), estimateTokenCount(content), 'gemini', req.resolvedWorkspaceId ?? null);
     res.status(201).json({ report: created });
   } catch (error) {
     console.error('Research request failed:', error);
@@ -490,7 +491,7 @@ router.get('/datasets', async (req: AuthRequest, res) => {
   }
 });
 
-router.post('/datasets', mediaUpload.single('file'), async (req: AuthRequest, res) => {
+router.post('/datasets', enforceRateLimitAndQuota({ feature: 'data' }), mediaUpload.single('file'), async (req: AuthRequest, res) => {
   try {
     let csvText = '';
     let filename = 'dataset.csv';
@@ -560,7 +561,7 @@ router.post('/datasets', mediaUpload.single('file'), async (req: AuthRequest, re
       })
       .returning();
 
-    await recordUsage(req.dbUser!.id, 'gemini-helium', 'data', estimateTokenCount(statsBrief), estimateTokenCount(analysisSummary));
+    await recordUsage(req.dbUser!.id, 'gemini-helium', 'data', estimateTokenCount(statsBrief), estimateTokenCount(analysisSummary), 'gemini', req.resolvedWorkspaceId ?? null);
     res.status(201).json({ dataset: created });
   } catch (error) {
     console.error('Dataset upload failed:', error);
@@ -569,7 +570,7 @@ router.post('/datasets', mediaUpload.single('file'), async (req: AuthRequest, re
   }
 });
 
-router.post('/datasets/:id/analyze', async (req: AuthRequest, res) => {
+router.post('/datasets/:id/analyze', enforceRateLimitAndQuota({ feature: 'data' }), async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params.id);
     const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
@@ -598,7 +599,7 @@ router.post('/datasets/:id/analyze', async (req: AuthRequest, res) => {
     });
 
     const answer = response.output_text ?? 'No answer generated.';
-    await recordUsage(req.dbUser!.id, 'gemini-helium', 'data', estimateTokenCount(context + question), estimateTokenCount(answer));
+    await recordUsage(req.dbUser!.id, 'gemini-helium', 'data', estimateTokenCount(context + question), estimateTokenCount(answer), 'gemini', req.resolvedWorkspaceId ?? null);
     res.json({ answer });
   } catch (error) {
     console.error('Dataset analyze failed:', error);
@@ -619,7 +620,7 @@ router.delete('/datasets/:id', async (req: AuthRequest, res) => {
 
 // ======================== CODE ASSISTANT ========================
 
-router.post('/code/assist', async (req: AuthRequest, res) => {
+router.post('/code/assist', enforceRateLimitAndQuota({ feature: 'code' }), async (req: AuthRequest, res) => {
   try {
     const schema = z.object({
       mode: z.enum(['generate', 'explain', 'debug', 'review', 'refactor', 'tests', 'docs']),
@@ -657,7 +658,7 @@ router.post('/code/assist', async (req: AuthRequest, res) => {
     });
 
     const result = response.output_text ?? 'No output generated.';
-    await recordUsage(req.dbUser!.id, 'gemini-helium', 'code', estimateTokenCount(userInput), estimateTokenCount(result));
+    await recordUsage(req.dbUser!.id, 'gemini-helium', 'code', estimateTokenCount(userInput), estimateTokenCount(result), 'gemini', req.resolvedWorkspaceId ?? null);
     res.json({ result });
   } catch (error) {
     console.error('Code assist failed:', error);
@@ -668,7 +669,7 @@ router.post('/code/assist', async (req: AuthRequest, res) => {
 
 // ======================== VISION STUDIO ========================
 
-router.post('/vision/analyze', mediaUpload.single('image'), async (req: AuthRequest, res) => {
+router.post('/vision/analyze', enforceRateLimitAndQuota({ feature: 'vision' }), mediaUpload.single('image'), async (req: AuthRequest, res) => {
   try {
     if (!req.file) {
       res.status(400).json({ error: 'Please upload an image file.' });
@@ -703,7 +704,7 @@ router.post('/vision/analyze', mediaUpload.single('image'), async (req: AuthRequ
     });
 
     const result = response.output_text ?? 'No visual analysis generated.';
-    await recordUsage(req.dbUser!.id, 'gemini-helium', 'vision', estimateTokenCount(prompt) + 258, estimateTokenCount(result));
+    await recordUsage(req.dbUser!.id, 'gemini-helium', 'vision', estimateTokenCount(prompt) + 258, estimateTokenCount(result), 'gemini', req.resolvedWorkspaceId ?? null);
     res.json({ result });
   } catch (error) {
     console.error('Vision analysis failed:', error);
@@ -730,7 +731,7 @@ interface GeneratedPromptPayload {
   variations: Array<{ label: string; prompt: string }>;
 }
 
-router.post('/vision/generate-prompt', async (req: AuthRequest, res) => {
+router.post('/vision/generate-prompt', enforceRateLimitAndQuota({ feature: 'vision_prompt' }), async (req: AuthRequest, res) => {
   const parsed = imagePromptSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid image prompt request.' });
@@ -816,6 +817,8 @@ router.post('/vision/generate-prompt', async (req: AuthRequest, res) => {
       'vision',
       estimateTokenCount(userPrompt),
       estimateTokenCount(response.output_text ?? payload.mainPrompt),
+      'gemini',
+      req.resolvedWorkspaceId ?? null,
     );
 
     res.json({
@@ -851,7 +854,7 @@ router.get('/vision/horde/status', (_req: AuthRequest, res) => {
   });
 });
 
-router.post('/vision/horde/generate', async (req: AuthRequest, res) => {
+router.post('/vision/horde/generate', enforceRateLimitAndQuota({ feature: 'vision_horde' }), async (req: AuthRequest, res) => {
   const parsed = hordeGenerateSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid AI Horde generation request.' });
@@ -866,6 +869,8 @@ router.post('/vision/horde/generate', async (req: AuthRequest, res) => {
       'vision',
       estimateTokenCount(parsed.data.prompt),
       256,
+      'aihorde',
+      req.resolvedWorkspaceId ?? null,
     );
     res.status(202).json(job);
   } catch (error) {
@@ -888,7 +893,7 @@ router.get('/vision/horde/job/:id', async (req: AuthRequest, res) => {
 
 // ======================== VOICE ASSISTANT ========================
 
-router.post('/voice/transcribe', mediaUpload.single('audio'), async (req: AuthRequest, res) => {
+router.post('/voice/transcribe', enforceRateLimitAndQuota({ feature: 'voice' }), mediaUpload.single('audio'), async (req: AuthRequest, res) => {
   try {
     if (!req.file) {
       res.status(400).json({ error: 'Please upload or record an audio clip.' });
@@ -919,7 +924,7 @@ router.post('/voice/transcribe', mediaUpload.single('audio'), async (req: AuthRe
     });
 
     const transcript = (response.output_text ?? '').trim();
-    await recordUsage(req.dbUser!.id, 'gemini-3.5-transcribe', 'voice', 200, estimateTokenCount(transcript));
+    await recordUsage(req.dbUser!.id, 'gemini-3.5-transcribe', 'voice', 200, estimateTokenCount(transcript), 'gemini', req.resolvedWorkspaceId ?? null);
     res.json({ transcript });
   } catch (error) {
     console.error('Voice transcribe failed:', error);
@@ -928,7 +933,7 @@ router.post('/voice/transcribe', mediaUpload.single('audio'), async (req: AuthRe
   }
 });
 
-router.post('/voice/tts', async (req: AuthRequest, res) => {
+router.post('/voice/tts', enforceRateLimitAndQuota({ feature: 'voice' }), async (req: AuthRequest, res) => {
   try {
     const schema = z.object({
       text: z.string().min(1).max(2000),
@@ -963,7 +968,7 @@ router.post('/voice/tts', async (req: AuthRequest, res) => {
       return;
     }
 
-    await recordUsage(req.dbUser!.id, 'gemini-3.8-flash-lite-tts', 'voice', estimateTokenCount(parsed.data.text), 120);
+    await recordUsage(req.dbUser!.id, 'gemini-3.8-flash-lite-tts', 'voice', estimateTokenCount(parsed.data.text), 120, 'gemini', req.resolvedWorkspaceId ?? null);
     res.json({ audioBase64: audioData, mimeType: 'audio/wav' });
   } catch (error) {
     console.error('Voice TTS failed:', error);
@@ -987,7 +992,7 @@ router.get('/meetings', async (req: AuthRequest, res) => {
   }
 });
 
-router.post('/meetings', mediaUpload.single('audio'), async (req: AuthRequest, res) => {
+router.post('/meetings', enforceRateLimitAndQuota({ feature: 'meeting' }), mediaUpload.single('audio'), async (req: AuthRequest, res) => {
   try {
     const title =
       typeof req.body?.title === 'string' && req.body.title.trim()
@@ -1068,7 +1073,7 @@ router.post('/meetings', mediaUpload.single('audio'), async (req: AuthRequest, r
       })
       .returning();
 
-    await recordUsage(req.dbUser!.id, 'gemini-helium', 'meeting', estimateTokenCount(transcript), 400);
+    await recordUsage(req.dbUser!.id, 'gemini-helium', 'meeting', estimateTokenCount(transcript), 400, 'gemini', req.resolvedWorkspaceId ?? null);
     res.status(201).json({ meeting: created });
   } catch (error) {
     console.error('Meeting processing failed:', error);
@@ -1104,7 +1109,7 @@ router.get('/education', async (req: AuthRequest, res) => {
   }
 });
 
-router.post('/education/generate', async (req: AuthRequest, res) => {
+router.post('/education/generate', enforceRateLimitAndQuota({ feature: 'education' }), async (req: AuthRequest, res) => {
   try {
     const schema = z.object({
       topic: z.string().min(2).max(200),
@@ -1202,7 +1207,7 @@ router.post('/education/generate', async (req: AuthRequest, res) => {
       })
       .returning();
 
-    await recordUsage(req.dbUser!.id, 'gemini-helium', 'education', estimateTokenCount(topic), 450);
+    await recordUsage(req.dbUser!.id, 'gemini-helium', 'education', estimateTokenCount(topic), 450, 'gemini', req.resolvedWorkspaceId ?? null);
     res.status(201).json({ item: created });
   } catch (error) {
     console.error('Education generate failed:', error);
