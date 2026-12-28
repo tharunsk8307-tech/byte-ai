@@ -380,16 +380,24 @@ router.patch('/messages/:id/feedback', async (req: AuthRequest, res) => {
   }
 });
 
+const chatImageSchema = z.object({
+  name: z.string().min(1).max(120),
+  mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
+  data: z.string().min(16).max(4_000_000),
+});
+
 const streamChatSchema = z.object({
   conversationId: z.number().int().positive(),
-  prompt: z.string().min(1).max(30000),
+  prompt: z.string().max(30000).default(''),
   model: z.string().optional(),
   thinkingLevel: z.string().optional(),
   useWebSearch: z.boolean().optional(),
   useMemory: z.boolean().optional(),
   documentIds: z.array(z.number().int().positive()).max(10).optional(),
+  images: z.array(chatImageSchema).max(4).optional(),
   regenerateFromMessageId: z.number().int().positive().optional(),
   editMessageId: z.number().int().positive().optional(),
+  ephemeral: z.boolean().optional(),
 });
 
 router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async (req: AuthRequest, res) => {
@@ -402,13 +410,22 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
   const userId = req.dbUser!.id;
   const {
     conversationId,
-    prompt,
+    prompt: rawPrompt,
     useWebSearch,
     useMemory,
     documentIds,
+    images = [],
     regenerateFromMessageId,
     editMessageId,
+    ephemeral = false,
   } = parsed.data;
+  const prompt = rawPrompt.trim();
+  const hasImages = images.length > 0;
+  if (!prompt && !hasImages) {
+    res.status(400).json({ error: 'Please enter a message or attach an image.' });
+    return;
+  }
+  const effectivePrompt = prompt || (images.length === 1 ? 'Analyze this image.' : 'Analyze these images.');
 
   const timer = new RequestTimer('chat/stream');
   const dbStart = performance.now();
@@ -432,7 +449,7 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
     );
 
     // Handle regenerate or edit by removing subsequent messages
-    const truncateFromId = editMessageId ?? regenerateFromMessageId;
+    const truncateFromId = ephemeral ? undefined : editMessageId ?? regenerateFromMessageId;
     if (truncateFromId) {
       const allMsgs = await db
         .select({ id: messages.id })
@@ -490,34 +507,48 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
     const shouldRetitle =
       conv.title === 'New Conversation' && historyRows.length === 0;
     const autoTitle = shouldRetitle
-      ? prompt.replace(/\s+/g, ' ').trim().slice(0, 58) || 'New Conversation'
+      ? effectivePrompt.replace(/\s+/g, ' ').trim().slice(0, 58) || 'New Conversation'
       : conv.title;
 
-    // Run user message insert and conversation metadata update in parallel
-    const [insertedUser] = await Promise.all([
-      !regenerateFromMessageId
-        ? db
-            .insert(messages)
-            .values({
-              conversationId,
-              userId,
-              role: 'user',
-              content: prompt,
+    const userImageSources: MessageSource[] = hasImages
+      ? images.map((img, idx) => ({
+          url: `#img-${idx + 1}`,
+          title: img.name,
+          snippet:
+            img.data.length <= 600_000 ? `data:${img.mimeType};base64,${img.data}` : undefined,
+        }))
+      : [];
+
+    // Run user message insert and conversation metadata update in parallel (skipped for ephemeral compare streams)
+    const [insertedUser] = ephemeral
+      ? [[]]
+      : await Promise.all([
+          !regenerateFromMessageId
+            ? db
+                .insert(messages)
+                .values({
+                  conversationId,
+                  userId,
+                  role: 'user',
+                  content:
+                    prompt ||
+                    (images.length === 1 ? 'Analyze this image.' : `Analyze ${images.length} images.`),
+                  model,
+                  inputTokens: estimateTokenCount(effectivePrompt) + images.length * 260,
+                  sources: userImageSources,
+                })
+                .returning()
+            : Promise.resolve([]),
+          db
+            .update(conversations)
+            .set({
+              title: autoTitle,
               model,
-              inputTokens: estimateTokenCount(prompt),
+              thinkingLevel,
+              updatedAt: new Date(),
             })
-            .returning()
-        : Promise.resolve([]),
-      db
-        .update(conversations)
-        .set({
-          title: autoTitle,
-          model,
-          thinkingLevel,
-          updatedAt: new Date(),
-        })
-        .where(eq(conversations.id, conversationId)),
-    ]);
+            .where(eq(conversations.id, conversationId)),
+        ]);
     const savedUserMessageId = insertedUser[0]?.id ?? null;
     timer.record('db', performance.now() - dbStart);
 
@@ -577,10 +608,14 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
       });
     }
 
-    // Build stateless multi-turn input array
+    // Build stateless multi-turn input array (with optional inline image blocks)
+    type GeminiContentBlock =
+      | { type: 'text'; text: string }
+      | { type: 'image'; mime_type: string; data: string };
+
     const inputHistory: Array<{
       type: 'user_input' | 'model_output';
-      content: Array<{ type: 'text'; text: string }>;
+      content: GeminiContentBlock[];
     }> = [];
 
     for (const h of historyRows) {
@@ -590,7 +625,18 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
         inputHistory.push({ type: 'model_output', content: [{ type: 'text', text: h.content }] });
       }
     }
-    inputHistory.push({ type: 'user_input', content: [{ type: 'text', text: prompt }] });
+
+    const latestUserContent: GeminiContentBlock[] = [{ type: 'text', text: effectivePrompt }];
+    if (hasImages) {
+      for (const img of images) {
+        latestUserContent.push({
+          type: 'image',
+          mime_type: img.mimeType,
+          data: img.data,
+        });
+      }
+    }
+    inputHistory.push({ type: 'user_input', content: latestUserContent });
 
     // Prepare SSE headers (disable proxy buffering so chunks stream immediately)
     timer.applyHeader(res);
@@ -629,11 +675,14 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
       }
     });
 
-    const useCohere = isCohereModel(model);
-    const useOpenRouter = isOpenRouterModel(model);
-    const useGroq = isGroqModel(model);
-    const useOllamaCloud = isOllamaCloudModel(model);
-    let effectiveModel = model;
+    const useCohere = !hasImages && isCohereModel(model);
+    const useOpenRouter = !hasImages && isOpenRouterModel(model);
+    const useGroq = !hasImages && isGroqModel(model);
+    const useOllamaCloud = !hasImages && isOllamaCloudModel(model);
+    const reroutedForVision =
+      hasImages &&
+      (isCohereModel(model) || isOpenRouterModel(model) || isGroqModel(model) || isOllamaCloudModel(model));
+    let effectiveModel = reroutedForVision ? 'gemini-3.5-flash-lite' : model;
     let effectiveProvider: 'cohere' | 'openrouter' | 'groq' | 'ollama-cloud' | 'gemini' = useCohere
       ? 'cohere'
       : useOpenRouter
@@ -881,7 +930,14 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
         realInputTokens = result.promptTokens;
         realOutputTokens = result.completionTokens;
       } else {
-        if (model === 'gemini-helium' && !useWebSearch && Date.now() < heliumSlowUntil) {
+        if (reroutedForVision) {
+          sendEvent('fallback', {
+            fromModel: model,
+            toModel: effectiveModel,
+            reason: 'Switched to Gemini 3.5 Flash Lite to analyze your attached image(s).',
+          });
+          await runGeminiStream('gemini-3.5-flash-lite', Boolean(useWebSearch), 'minimal', 30_000);
+        } else if (model === 'gemini-helium' && !useWebSearch && !hasImages && Date.now() < heliumSlowUntil) {
           effectiveModel = 'gemini-3.5-flash-lite';
           effectiveProvider = 'gemini';
           sendEvent('fallback', {
@@ -892,11 +948,11 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
           await runGeminiStream('gemini-3.5-flash-lite', false, 'minimal', 20_000);
         } else {
           try {
-            if (model === 'gemini-helium' && !useWebSearch) {
+            if (model === 'gemini-helium' && !useWebSearch && !hasImages) {
               await runGeminiStream('gemini-helium', false, undefined, HELIUM_FAST_TIMEOUT_MS);
               heliumSlowUntil = 0;
             } else {
-              await runGeminiStream(model, Boolean(useWebSearch), undefined, 25_000);
+              await runGeminiStream(model, Boolean(useWebSearch), undefined, 30_000);
             }
           } catch (geminiErr) {
             const gMsg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
@@ -949,28 +1005,48 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
       estimateTokenCount(systemParts.join('\n') + historyRows.map((h) => h.content).join('\n') + prompt);
     const outputTokens = realOutputTokens ?? estimateTokenCount(fullText + thoughtText);
 
-    const [savedAssistant] = await timer.time('db_save', () =>
-      db
-        .insert(messages)
-        .values({
-          conversationId,
-          userId,
-          role: 'assistant',
-          content: fullText || '(Generation stopped before text was produced.)',
-          thoughtSummary: thoughtText || null,
-          model: effectiveModel,
-          inputTokens,
-          outputTokens,
-          sources: combinedSources,
-        })
-        .returning(),
-    );
+    const assistantContent = fullText || '(Generation stopped before text was produced.)';
+    const [savedAssistant] = ephemeral
+      ? [
+          {
+            id: -Date.now(),
+            conversationId,
+            userId,
+            role: 'assistant' as const,
+            content: assistantContent,
+            thoughtSummary: thoughtText || null,
+            model: effectiveModel,
+            inputTokens,
+            outputTokens,
+            sources: combinedSources,
+            feedback: null,
+            createdAt: new Date().toISOString(),
+          },
+        ]
+      : await timer.time('db_save', () =>
+          db
+            .insert(messages)
+            .values({
+              conversationId,
+              userId,
+              role: 'assistant',
+              content: assistantContent,
+              thoughtSummary: thoughtText || null,
+              model: effectiveModel,
+              inputTokens,
+              outputTokens,
+              sources: combinedSources,
+            })
+            .returning(),
+        );
 
     sendEvent('done', {
       message: savedAssistant,
       sources: combinedSources,
     });
-    timer.log(`model=${effectiveModel} provider=${effectiveProvider} web=${Boolean(useWebSearch)}`);
+    timer.log(
+      `model=${effectiveModel} provider=${effectiveProvider} web=${Boolean(useWebSearch)}${ephemeral ? ' ephemeral=true' : ''}`,
+    );
     res.end();
 
     // Update usage metrics and conversation metadata without delaying the user stream end
@@ -984,10 +1060,14 @@ router.post('/chat/stream', enforceRateLimitAndQuota({ feature: 'chat' }), async
         effectiveProvider,
         req.resolvedWorkspaceId ?? null,
       ),
-      db
-        .update(conversations)
-        .set({ model: effectiveModel, updatedAt: new Date() })
-        .where(eq(conversations.id, conversationId)),
+      ...(ephemeral
+        ? []
+        : [
+            db
+              .update(conversations)
+              .set({ model: effectiveModel, updatedAt: new Date() })
+              .where(eq(conversations.id, conversationId)),
+          ]),
     ]).catch((bgErr) => {
       console.error('Post-chat usage/update failed:', bgErr);
     });

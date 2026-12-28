@@ -58,7 +58,7 @@ export function rateLimit(maxRequests = 90, windowMs = 60_000) {
 export function securityHeaders(_req: Request, res: Response, next: NextFunction): void {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Permissions-Policy', 'microphone=(self), camera=()');
+  res.setHeader('Permissions-Policy', 'microphone=(self), camera=(self)');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
   next();
 }

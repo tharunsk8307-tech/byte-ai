@@ -30,6 +30,7 @@ import {
 import { useAppStore } from '../store/useAppStore.ts';
 import type { Conversation, NavSection } from '../types/app.ts';
 import { logOut } from '../lib/firebase.ts';
+import { getTagColor, useConversationTags } from '../lib/conversationTags.ts';
 
 interface NavGroup {
   label: string;
@@ -97,15 +98,49 @@ export function Sidebar({
   } = useAppStore();
 
   const [chatQuery, setChatQuery] = useState('');
+  const [selectedTagId, setSelectedTagId] = useState<string | null>(null);
+  const { tags, assignments, getConversationTags } = useConversationTags(
+    userProfile?.id ?? userProfile?.email,
+  );
   const isAdmin = userProfile?.role === 'admin';
+
+  const usedTags = useMemo(() => {
+    const activeIds = new Set<string>();
+    for (const conv of conversations) {
+      for (const tid of assignments[String(conv.id)] ?? []) {
+        activeIds.add(tid);
+      }
+    }
+    return tags.filter((t) => activeIds.has(t.id));
+  }, [assignments, conversations, tags]);
 
   const filteredConversations = useMemo(() => {
     const q = chatQuery.trim().toLowerCase();
-    if (!q) return conversations;
-    return conversations.filter(
-      (c) => (c.title || '').toLowerCase().includes(q) || (c.model || '').toLowerCase().includes(q),
-    );
-  }, [conversations, chatQuery]);
+    return conversations.filter((c) => {
+      if (selectedTagId) {
+        const ids = assignments[String(c.id)] ?? [];
+        if (!ids.includes(selectedTagId)) return false;
+      }
+      if (!q) return true;
+      const tagNames = getConversationTags(c.id)
+        .map((t) => t.name.toLowerCase())
+        .join(' ');
+      return (
+        (c.title || '').toLowerCase().includes(q) ||
+        (c.model || '').toLowerCase().includes(q) ||
+        tagNames.includes(q)
+      );
+    });
+  }, [assignments, chatQuery, conversations, getConversationTags, selectedTagId]);
+
+  const pinnedConversations = useMemo(
+    () => filteredConversations.filter((c) => c.pinned),
+    [filteredConversations],
+  );
+  const recentConversations = useMemo(
+    () => filteredConversations.filter((c) => !c.pinned),
+    [filteredConversations],
+  );
 
   const userInitial = (userProfile?.displayName || userProfile?.username || userProfile?.email || 'B')
     .trim()
@@ -175,22 +210,125 @@ export function Sidebar({
             />
           </div>
 
+          {usedTags.length > 0 && (
+            <div className="mt-2 flex items-center gap-1 overflow-x-auto pb-0.5">
+              <button
+                type="button"
+                onClick={() => setSelectedTagId(null)}
+                className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                  selectedTagId === null
+                    ? 'border-[#7C5CFF]/50 bg-[#7C5CFF]/15 text-[#6D28D9] dark:text-[#C4B5FD]'
+                    : 'border-slate-200 bg-white text-slate-500 hover:text-slate-700 dark:border-white/[0.07] dark:bg-[#0F0D1A] dark:text-slate-400 dark:hover:text-slate-200'
+                }`}
+              >
+                All
+              </button>
+              {usedTags.map((tag) => {
+                const color = getTagColor(tag.color);
+                const active = selectedTagId === tag.id;
+                return (
+                  <button
+                    key={tag.id}
+                    type="button"
+                    onClick={() => setSelectedTagId(active ? null : tag.id)}
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                      active
+                        ? color.badge
+                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-white/[0.07] dark:bg-[#0F0D1A] dark:text-slate-300 dark:hover:bg-white/[0.06]'
+                    }`}
+                  >
+                    <span className={`h-1.5 w-1.5 rounded-full ${color.dot}`} />
+                    <span>{tag.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {pinnedConversations.length > 0 && (
+            <div className="mt-3">
+              <div className="flex items-center justify-between px-1">
+                <span className="inline-flex items-center gap-1 text-[10px] font-semibold tracking-[0.12em] text-[#7C5CFF] dark:text-[#A78BFA]">
+                  <Pin className="h-2.5 w-2.5 fill-current" />
+                  <span>PINNED</span>
+                </span>
+                <span className="text-[10px] font-bold tabular-nums text-[#7C5CFF] dark:text-[#A78BFA]">
+                  {pinnedConversations.length}
+                </span>
+              </div>
+              <div className="mt-1 space-y-0.5">
+                {pinnedConversations.map((conv) => {
+                  const isSelected = activeSection === 'chat' && activeConversationId === conv.id;
+                  return (
+                    <div
+                      key={conv.id}
+                      className={`group flex items-center gap-1 rounded-xl border px-2 py-1.5 text-xs transition-colors ${
+                        isSelected
+                          ? 'border-[#7C5CFF]/35 bg-[#7C5CFF]/15 text-[#6D28D9] dark:text-white'
+                          : 'border-[#7C5CFF]/15 bg-[#7C5CFF]/[0.06] text-slate-700 hover:bg-[#7C5CFF]/12 dark:border-[#7C5CFF]/20 dark:bg-[#7C5CFF]/[0.08] dark:text-slate-200 dark:hover:bg-[#7C5CFF]/[0.15]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onSelectConversation(conv.id)}
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                      >
+                        <Pin className="h-3.5 w-3.5 shrink-0 fill-current text-[#7C5CFF] dark:text-[#A78BFA]" />
+                        <span className="truncate font-medium">{conv.title}</span>
+                        {getConversationTags(conv.id).slice(0, 2).map((t) => (
+                          <span
+                            key={t.id}
+                            title={t.name}
+                            className={`h-2 w-2 shrink-0 rounded-full ${getTagColor(t.color).dot}`}
+                          />
+                        ))}
+                      </button>
+                      <div className="flex items-center gap-0.5 sm:opacity-70 sm:group-hover:opacity-100">
+                        <button
+                          type="button"
+                          onClick={() => onTogglePin(conv)}
+                          aria-label="Unpin conversation"
+                          title="Unpin"
+                          className="rounded p-1 text-[#7C5CFF] hover:bg-slate-300/60 dark:text-[#A78BFA] dark:hover:bg-white/10"
+                        >
+                          <Pin className="h-3 w-3 fill-current" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteConversation(conv.id)}
+                          aria-label="Delete conversation"
+                          className="rounded p-1 text-slate-400 hover:bg-rose-500/20 hover:text-rose-500"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           <div className="mt-3 flex items-center justify-between px-1">
             <span className="text-[10px] font-semibold tracking-[0.12em] text-slate-500 dark:text-slate-500">
               RECENT CHATS
             </span>
             <span className="text-[10px] font-bold tabular-nums text-[#7C5CFF] dark:text-[#A78BFA]">
-              {filteredConversations.length}
+              {recentConversations.length}
             </span>
           </div>
 
           <div className="mt-1.5 max-h-44 space-y-0.5 overflow-y-auto pr-0.5">
-            {filteredConversations.length === 0 ? (
+            {recentConversations.length === 0 ? (
               <p className="px-2 py-2.5 text-center text-[11px] text-slate-400 dark:text-slate-500">
-                {chatQuery ? 'No matching chats' : 'No conversations yet'}
+                {chatQuery
+                  ? 'No matching chats'
+                  : pinnedConversations.length > 0
+                    ? 'All chats are pinned'
+                    : 'No conversations yet'}
               </p>
             ) : (
-              filteredConversations.slice(0, 20).map((conv) => {
+              recentConversations.slice(0, 20).map((conv) => {
                 const isSelected = activeSection === 'chat' && activeConversationId === conv.id;
                 return (
                   <div
@@ -206,19 +344,23 @@ export function Sidebar({
                       onClick={() => onSelectConversation(conv.id)}
                       className="flex min-w-0 flex-1 items-center gap-2 text-left"
                     >
-                      {conv.pinned ? (
-                        <Pin className="h-3.5 w-3.5 shrink-0 text-[#7C5CFF] dark:text-[#A78BFA]" />
-                      ) : (
-                        <MessageSquare className="h-3.5 w-3.5 shrink-0 text-slate-400 dark:text-slate-500" />
-                      )}
+                      <MessageSquare className="h-3.5 w-3.5 shrink-0 text-slate-400 dark:text-slate-500" />
                       <span className="truncate">{conv.title}</span>
+                      {getConversationTags(conv.id).slice(0, 2).map((t) => (
+                        <span
+                          key={t.id}
+                          title={t.name}
+                          className={`h-2 w-2 shrink-0 rounded-full ${getTagColor(t.color).dot}`}
+                        />
+                      ))}
                     </button>
-                    <div className="hidden items-center gap-0.5 group-hover:flex">
+                    <div className="flex items-center gap-0.5 lg:hidden lg:group-hover:flex">
                       <button
                         type="button"
                         onClick={() => onTogglePin(conv)}
-                        aria-label={conv.pinned ? 'Unpin conversation' : 'Pin conversation'}
-                        className="rounded p-1 text-slate-400 hover:bg-slate-300/60 hover:text-slate-700 dark:hover:bg-white/10 dark:hover:text-white"
+                        aria-label="Pin conversation"
+                        title="Pin to top"
+                        className="rounded p-1 text-slate-400 hover:bg-slate-300/60 hover:text-[#7C5CFF] dark:hover:bg-white/10 dark:hover:text-[#A78BFA]"
                       >
                         <Pin className="h-3 w-3" />
                       </button>

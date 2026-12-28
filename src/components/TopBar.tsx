@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { PanelLeft, Sun, Moon, Search, Bell, Menu, MessageSquare, FileText } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore.ts';
+import { PWAInstallButton } from './PWAInstallButton.tsx';
 import type { Conversation, DocumentItem, NavSection } from '../types/app.ts';
 
 const SECTION_META: Record<NavSection, { group: string; label: string }> = {
@@ -39,22 +40,12 @@ export function TopBar({ conversations = [], documents = [], onSelectConversatio
     setMobileMenuOpen,
     activeSection,
     setActiveSection,
+    setCommandPaletteOpen,
     userProfile,
   } = useAppStore();
 
   const [bellOpen, setBellOpen] = useState(false);
   const bellRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setActiveSection('search');
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [setActiveSection]);
 
   useEffect(() => {
     if (!bellOpen) return;
@@ -104,17 +95,27 @@ export function TopBar({ conversations = [], documents = [], onSelectConversatio
       <div className="flex shrink-0 items-center gap-2.5">
         <button
           type="button"
-          onClick={() => setActiveSection('search')}
+          onClick={() => setCommandPaletteOpen(true)}
           className="hidden h-9 w-56 items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs text-slate-400 transition-colors hover:border-[#7C5CFF]/40 sm:flex md:w-64 dark:border-white/[0.08] dark:bg-[#141222] dark:text-slate-400 dark:hover:border-[#7C5CFF]/50"
         >
           <span className="inline-flex items-center gap-2 truncate">
             <Search className="h-3.5 w-3.5 shrink-0" />
-            <span className="truncate">Search recent activity...</span>
+            <span className="truncate">Jump to tool or chat...</span>
           </span>
           <kbd className="shrink-0 rounded-md border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-slate-400">
             Ctrl K
           </kbd>
         </button>
+        <button
+          type="button"
+          onClick={() => setCommandPaletteOpen(true)}
+          aria-label="Open command palette"
+          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 text-slate-600 transition-colors hover:bg-slate-100 sm:hidden dark:border-white/[0.08] dark:bg-[#141222] dark:text-slate-300 dark:hover:bg-white/[0.08]"
+        >
+          <Search className="h-4 w-4" />
+        </button>
+
+        <PWAInstallButton variant="compact" />
 
         <button
           type="button"

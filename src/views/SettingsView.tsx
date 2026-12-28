@@ -13,6 +13,8 @@ import {
 } from 'lucide-react';
 import { authFetch, logOut } from '../lib/firebase.ts';
 import { useAppStore } from '../store/useAppStore.ts';
+import { PWAInstallButton } from '../components/PWAInstallButton.tsx';
+import { AppUpdateSettingsCard } from '../components/AppUpdateBanner.tsx';
 import type { MemoryItem } from '../types/app.ts';
 
 interface NotificationPrefs {
@@ -253,6 +255,9 @@ export function SettingsView({ onProfileUpdated }: { onProfileUpdated: () => voi
           <span>Changes are saved automatically.</span>
         </p>
       </section>
+
+      <PWAInstallButton variant="card" />
+      <AppUpdateSettingsCard />
 
       {/* Account Preferences */}
       <form

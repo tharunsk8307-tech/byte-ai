@@ -22,7 +22,7 @@ const PORT = Number(
     : (process.env.DEFAULT_APP_PORT ?? 3000),
 );
 
-const COMPRESSIBLE_RE = /\.(?:js|mjs|css|html|json|svg|txt|xml|wasm)$/i;
+const COMPRESSIBLE_RE = /\.(?:js|mjs|css|html|json|webmanifest|svg|txt|xml|wasm)$/i;
 
 function staticGzipMiddleware(
   req: express.Request,
@@ -65,6 +65,7 @@ function staticGzipMiddleware(
       '.css': 'text/css; charset=utf-8',
       '.html': 'text/html; charset=utf-8',
       '.json': 'application/json; charset=utf-8',
+      '.webmanifest': 'application/manifest+json; charset=utf-8',
       '.svg': 'image/svg+xml',
       '.txt': 'text/plain; charset=utf-8',
       '.xml': 'application/xml; charset=utf-8',
@@ -73,7 +74,12 @@ function staticGzipMiddleware(
     res.setHeader('Content-Type', mimeMap[ext] ?? 'application/octet-stream');
     res.setHeader('Content-Encoding', 'gzip');
     res.setHeader('Vary', 'Accept-Encoding');
-    if (cleanPath.endsWith('index.html')) {
+    if (
+      cleanPath.endsWith('index.html') ||
+      cleanPath === '/sw.js' ||
+      cleanPath === '/registerSW.js' ||
+      cleanPath === '/manifest.webmanifest'
+    ) {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     } else if (cleanPath.startsWith('/assets/') && !cleanPath.startsWith('/assets/aistudio/')) {
       res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
@@ -99,6 +105,96 @@ async function bootstrap() {
   // Lightweight liveness check (no DB probe on startup)
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', service: 'BYTE' });
+  });
+
+  // In-app Android APK update checker backed by GitHub Releases (cached 5 min)
+  const releaseCache = new Map<string, { fetchedAt: number; payload: Record<string, unknown> }>();
+  const RELEASE_CACHE_TTL_MS = 5 * 60_000;
+  const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+  app.get('/api/app/latest-release', async (req, res) => {
+    try {
+      const requestedRepo = typeof req.query.repo === 'string' ? req.query.repo.trim() : '';
+      const envRepo = (process.env.GITHUB_REPO ?? '').trim();
+      const repo = requestedRepo || envRepo;
+
+      if (!repo) {
+        res.json({ configured: false, repo: null, latest: null });
+        return;
+      }
+      if (!GITHUB_REPO_RE.test(repo)) {
+        res.status(400).json({ error: 'Repository must be in owner/repo format.' });
+        return;
+      }
+
+      const cached = releaseCache.get(repo);
+      if (cached && Date.now() - cached.fetchedAt < RELEASE_CACHE_TTL_MS && req.query.force !== 'true') {
+        res.json(cached.payload);
+        return;
+      }
+
+      const ghRes = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'ByteAI-App-Update-Checker',
+          ...(process.env.GITHUB_TOKEN ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {}),
+        },
+        signal: AbortSignal.timeout(8_000),
+      });
+
+      if (ghRes.status === 404) {
+        const payload = { configured: true, repo, latest: null, message: 'No published releases found yet.' };
+        releaseCache.set(repo, { fetchedAt: Date.now(), payload });
+        res.json(payload);
+        return;
+      }
+      if (!ghRes.ok) {
+        res.status(502).json({ error: `GitHub API returned HTTP ${ghRes.status}.` });
+        return;
+      }
+
+      const data = (await ghRes.json()) as {
+        tag_name?: string;
+        name?: string;
+        body?: string;
+        html_url?: string;
+        published_at?: string;
+        assets?: Array<{ name?: string; browser_download_url?: string; size?: number }>;
+      };
+
+      const tag = String(data.tag_name ?? '').trim();
+      const buildMatch = tag.match(/-b(\d+)$/i);
+      const versionCode = buildMatch ? Number(buildMatch[1]) : null;
+      const versionName = tag.replace(/^v/i, '').replace(/-b\d+$/i, '') || tag;
+      const assets = Array.isArray(data.assets) ? data.assets : [];
+      const apkAsset =
+        assets.find((a) => typeof a.name === 'string' && /^ByteAI-.*\.apk$/i.test(a.name)) ??
+        assets.find((a) => typeof a.name === 'string' && /\.apk$/i.test(a.name)) ??
+        null;
+
+      const payload = {
+        configured: true,
+        repo,
+        latest: {
+          tag,
+          name: data.name || tag,
+          versionName,
+          versionCode,
+          htmlUrl: data.html_url || `https://github.com/${repo}/releases`,
+          apkUrl: apkAsset?.browser_download_url ?? null,
+          apkName: apkAsset?.name ?? null,
+          apkSizeBytes: apkAsset?.size ?? null,
+          notes: typeof data.body === 'string' ? data.body.slice(0, 800) : '',
+          publishedAt: data.published_at ?? null,
+        },
+      };
+      releaseCache.set(repo, { fetchedAt: Date.now(), payload });
+      res.json(payload);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Could not check for updates right now.',
+      });
+    }
   });
 
   // Public read-only shared conversation endpoint (only when explicitly shared by owner)
@@ -155,15 +251,34 @@ async function bootstrap() {
   app.use('/api/v1', apiV1);
 
   if (!isProduction) {
-    const hmrDisabled = process.env.DISABLE_HMR === 'true';
+    const hmrDisabled =
+      process.env.DISABLE_HMR === 'true' || Boolean(process.env.CONTROL_PLANE_PORT);
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: !hmrDisabled,
+        hmr: hmrDisabled ? false : true,
+        ...(hmrDisabled ? { ws: false } : {}),
         watch: hmrDisabled ? null : {},
       },
       appType: 'spa',
     });
+    if (hmrDisabled) {
+      app.get('/@vite/client', async (_req, res, next) => {
+        try {
+          const transformed = await vite.transformRequest('/@vite/client');
+          if (!transformed?.code) return next();
+          const code = transformed.code
+            .replaceAll('await wsTransport.connect(handlers);', 'return;')
+            .replaceAll('await wsTransport.disconnect();', 'return;')
+            .replaceAll('wsTransport.send(data);', 'return;');
+          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.send(code);
+        } catch {
+          next();
+        }
+      });
+    }
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
@@ -175,8 +290,16 @@ async function bootstrap() {
           maxAge: '7d',
           setHeaders: (res, filePath) => {
             const normalized = filePath.replace(/\\/g, '/');
-            if (normalized.endsWith('/index.html')) {
+            if (
+              normalized.endsWith('/index.html') ||
+              normalized.endsWith('/sw.js') ||
+              normalized.endsWith('/registerSW.js') ||
+              normalized.endsWith('/manifest.webmanifest')
+            ) {
               res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+              if (normalized.endsWith('/manifest.webmanifest')) {
+                res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+              }
             } else if (normalized.includes('/assets/') && !normalized.includes('/assets/aistudio/')) {
               res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
             } else if (/\.(png|jpe?g|webp|gif|ico|svg|woff2?)$/i.test(normalized)) {

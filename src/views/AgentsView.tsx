@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Bot, Play, Plus, Trash2, CheckCircle2, XCircle, Clock } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
 import { MarkdownRenderer } from '../components/MarkdownRenderer.tsx';
+import { ResultActionBar } from '../components/ResultActionBar.tsx';
 import type { AgentItem, AgentRunItem } from '../types/app.ts';
 
 export function AgentsView() {
@@ -376,6 +377,13 @@ export function AgentsView() {
                     )}
                     <div className="mt-4">
                       <MarkdownRenderer content={run.output} />
+                      <ResultActionBar
+                        className="mt-3"
+                        title={`Agent Run #${run.id}`}
+                        content={run.output}
+                        chatPromptPrefix="Continue working from this AI agent output:"
+                        filename={`agent-run-${run.id}`}
+                      />
                     </div>
                   </div>
                 );

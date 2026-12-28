@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Code2, Play } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
 import { MarkdownRenderer } from '../components/MarkdownRenderer.tsx';
+import { ResultActionBar } from '../components/ResultActionBar.tsx';
 import { SkeletonContentBlock } from '../components/Skeleton.tsx';
 
 const MODES = [
@@ -138,6 +139,13 @@ export function CodeAssistantView() {
             <span>Result · {language} · {mode}</span>
           </div>
           <MarkdownRenderer content={result} />
+          <ResultActionBar
+            className="mt-4"
+            title={`${language} ${mode}`}
+            content={result}
+            chatPromptPrefix={`Help me refine this ${language} code (${mode}):`}
+            filename={`code-${language}-${mode}`}
+          />
         </div>
       )}
     </div>

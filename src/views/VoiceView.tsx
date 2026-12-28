@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { Mic, Square, Upload, Volume2 } from 'lucide-react';
 import { authFetch, getAuthToken } from '../lib/firebase.ts';
+import { ResultActionBar } from '../components/ResultActionBar.tsx';
 
 export function VoiceView() {
   const [recording, setRecording] = useState(false);
@@ -176,13 +177,21 @@ export function VoiceView() {
             className="w-full rounded-lg border border-slate-300 bg-slate-50 p-3 text-sm focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-[#0E0C18]"
           />
           {transcript && (
-            <button
-              type="button"
-              onClick={() => setTtsText(transcript.slice(0, 1500))}
-              className="text-xs font-medium text-indigo-600 hover:underline dark:text-[#A78BFA]"
-            >
-              Send transcript to Text-to-Speech
-            </button>
+            <div className="space-y-3">
+              <button
+                type="button"
+                onClick={() => setTtsText(transcript.slice(0, 1500))}
+                className="text-xs font-medium text-indigo-600 hover:underline dark:text-[#A78BFA]"
+              >
+                Send transcript to Text-to-Speech
+              </button>
+              <ResultActionBar
+                title="Voice Transcript"
+                content={transcript}
+                chatPromptPrefix="Summarize or answer based on this voice transcript:"
+                filename="voice-transcript"
+              />
+            </div>
           )}
         </div>
 

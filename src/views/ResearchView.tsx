@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Globe, Printer, Trash2, ExternalLink, Search, RotateCcw, Square, Loader2 } from 'lucide-react';
 import { authFetch, getAuthToken } from '../lib/firebase.ts';
 import { MarkdownRenderer } from '../components/MarkdownRenderer.tsx';
+import { ResultActionBar } from '../components/ResultActionBar.tsx';
 import { SkeletonMessageLines } from '../components/Skeleton.tsx';
 import type { ResearchReportItem } from '../types/app.ts';
 
@@ -366,6 +367,13 @@ export function ResearchView() {
               </div>
 
               <MarkdownRenderer content={selected.content} />
+              <ResultActionBar
+                className="mt-4"
+                title={selected.query}
+                content={selected.content}
+                chatPromptPrefix={`Follow up on this research briefing about "${selected.query}":`}
+                filename={`research-${selected.query}`}
+              />
 
               {selected.sources && selected.sources.length > 0 && (
                 <div className="mt-6 min-w-0 border-t border-slate-200 pt-4 dark:border-white/[0.07]">

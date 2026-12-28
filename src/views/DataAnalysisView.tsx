@@ -13,6 +13,7 @@ import {
 } from 'recharts';
 import { authFetch, getAuthToken } from '../lib/firebase.ts';
 import { MarkdownRenderer } from '../components/MarkdownRenderer.tsx';
+import { ResultActionBar } from '../components/ResultActionBar.tsx';
 import type { DatasetItem } from '../types/app.ts';
 
 export function DataAnalysisView() {
@@ -299,6 +300,12 @@ export function DataAnalysisView() {
               <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-white/[0.07] dark:bg-[#141222] space-y-4">
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-white">AI Statistical Assessment</h3>
                 <MarkdownRenderer content={selected.analysisSummary} />
+                <ResultActionBar
+                  title={`Analysis: ${selected.name}`}
+                  content={selected.analysisSummary}
+                  chatPromptPrefix={`Let's dive deeper into this dataset analysis for "${selected.name}":`}
+                  filename={`analysis-${selected.name}`}
+                />
 
                 <form onSubmit={askQuestion} className="flex gap-2 border-t border-slate-200 pt-4 dark:border-white/[0.07]">
                   <input
@@ -320,6 +327,13 @@ export function DataAnalysisView() {
                 {answer && (
                   <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 dark:border-white/[0.07] dark:bg-[#0E0C18]">
                     <MarkdownRenderer content={answer} />
+                    <ResultActionBar
+                      className="mt-3"
+                      title={`Data Q&A: ${selected.name}`}
+                      content={answer}
+                      chatPromptPrefix={`Follow up on this finding from "${selected.name}":`}
+                      filename={`qa-${selected.name}`}
+                    />
                   </div>
                 )}
               </div>

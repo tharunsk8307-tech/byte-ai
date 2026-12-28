@@ -2,6 +2,7 @@ import React, { useState, useRef } from 'react';
 import { Upload, FileText, Trash2, Search, Sparkles } from 'lucide-react';
 import { authFetch, getAuthToken } from '../lib/firebase.ts';
 import { MarkdownRenderer } from '../components/MarkdownRenderer.tsx';
+import { ResultActionBar } from '../components/ResultActionBar.tsx';
 import { SkeletonContentBlock } from '../components/Skeleton.tsx';
 import type { DocumentItem } from '../types/app.ts';
 
@@ -261,6 +262,12 @@ export function DocumentsView({
         {!ragLoading && ragAnswer && (
           <div className="mt-5 space-y-4 border-t border-slate-200 pt-5 dark:border-white/[0.07]">
             <MarkdownRenderer content={ragAnswer} />
+            <ResultActionBar
+              title="Document Answer"
+              content={ragAnswer}
+              chatPromptPrefix="Continue discussing this answer from my documents:"
+              filename="document-answer"
+            />
             {ragMatches.length > 0 && (
               <div>
                 <p className="mb-2 text-xs font-medium text-slate-500 dark:text-slate-400">Retrieved Passages</p>

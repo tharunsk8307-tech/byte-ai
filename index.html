@@ -8,9 +8,14 @@
     <meta property="og:title" content="ByteAI — Enterprise AI Workspace" />
     <meta property="og:description" content="Enterprise self-hosted AI workspace with multi-model routing, document intelligence, AI agents, research, code assistance, data analysis, voice, vision, education, and team collaboration backed by PostgreSQL." />
     <meta property="og:type" content="website" />
+    <meta name="theme-color" content="#090D16" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="ByteAI" />
     <meta property="og:image" content="/assets/aistudio/ByteAI_logo_square_b63c8d34.png" />
-    <link rel="icon" type="image/png" href="/assets/aistudio/ByteAI_logo_square_b63c8d34.png" />
-    <link rel="apple-touch-icon" href="/assets/aistudio/ByteAI_logo_square_b63c8d34.png" />
+    <link rel="icon" type="image/png" href="/pwa-192x192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -77,7 +82,9 @@
 
         window.addEventListener('unhandledrejection', function (ev) {
           var reason = ev && ev.reason;
-          showBootError(reason && reason.message ? reason.message : reason);
+          var msg = reason && reason.message ? reason.message : String(reason || '');
+          if (msg.indexOf('WebSocket closed without opened') !== -1) return;
+          showBootError(msg);
         });
       })();
     </script>

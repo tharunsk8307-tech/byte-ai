@@ -13,6 +13,9 @@ import { AuthScreen } from './components/AuthScreen.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
 import { TopBar } from './components/TopBar.tsx';
 import { MobileBottomNav } from './components/MobileBottomNav.tsx';
+import { OfflineIndicator } from './components/OfflineIndicator.tsx';
+import { AppUpdateBanner } from './components/AppUpdateBanner.tsx';
+import { CommandPalette } from './components/CommandPalette.tsx';
 import { SkeletonAppShell, SkeletonContentBlock } from './components/Skeleton.tsx';
 import type { ChatMessage, Conversation, DocumentItem, ProjectItem } from './types/app.ts';
 
@@ -138,6 +141,9 @@ export default function App() {
     setSelectedModel,
     setThinkingLevel,
     setActiveProjectId,
+    commandPaletteOpen,
+    setCommandPaletteOpen,
+    setCompareModeRequested,
   } = useAppStore();
 
   const [authReady, setAuthReady] = useState(false);
@@ -160,6 +166,17 @@ export default function App() {
       root.classList.remove('dark');
     }
   }, [theme]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen(!useAppStore.getState().commandPaletteOpen);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [setCommandPaletteOpen]);
 
   useEffect(() => {
     let cancelled = false;
@@ -313,11 +330,22 @@ export default function App() {
   };
 
   const handleTogglePin = async (conv: Conversation) => {
-    await authFetch(`/api/v1/conversations/${conv.id}`, {
+    const nextPinned = !conv.pinned;
+    setConversations((prev) =>
+      prev
+        .map((c) => (c.id === conv.id ? { ...c, pinned: nextPinned } : c))
+        .sort((a, b) => {
+          if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+          return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+        }),
+    );
+    const res = await authFetch(`/api/v1/conversations/${conv.id}`, {
       method: 'PATCH',
-      body: JSON.stringify({ pinned: !conv.pinned }),
+      body: JSON.stringify({ pinned: nextPinned }),
     });
-    refreshConversations();
+    if (!res.ok) {
+      void refreshConversations();
+    }
   };
 
   if (sharedToken) {
@@ -418,12 +446,16 @@ export default function App() {
                 }}
                 onRefreshConversations={refreshConversations}
                 onNewChat={handleNewChat}
+                onTogglePin={handleTogglePin}
                 documents={documents}
                 projects={projects}
               />
             )}
             {activeSection === 'search' && (
-              <SearchChatsView onOpenConversation={openConversation} />
+              <SearchChatsView
+                conversations={conversations}
+                onOpenConversation={openConversation}
+              />
             )}
             {activeSection === 'documents' && (
               <DocumentsView documents={documents} onRefresh={refreshDocuments} />
@@ -458,6 +490,19 @@ export default function App() {
 
         <MobileBottomNav />
       </div>
+      <OfflineIndicator />
+      <AppUpdateBanner />
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        conversations={conversations}
+        onNewChat={handleNewChat}
+        onSelectConversation={openConversation}
+        onStartCompareMode={() => {
+          setCompareModeRequested(true);
+          setActiveSection('chat');
+        }}
+      />
     </div>
   );
 }

@@ -27,6 +27,12 @@ interface AppState {
   setActiveProjectId: (id: number | null) => void;
   userProfile: UserProfile | null;
   setUserProfile: (profile: UserProfile | null) => void;
+  pendingChatDraft: string | null;
+  setPendingChatDraft: (draft: string | null) => void;
+  commandPaletteOpen: boolean;
+  setCommandPaletteOpen: (open: boolean) => void;
+  compareModeRequested: boolean;
+  setCompareModeRequested: (val: boolean) => void;
 }
 
 function readStoredTheme(): 'dark' | 'light' {
@@ -83,4 +89,10 @@ export const useAppStore = create<AppState>((set) => ({
   setActiveProjectId: (activeProjectId) => set({ activeProjectId }),
   userProfile: null,
   setUserProfile: (userProfile) => set({ userProfile }),
+  pendingChatDraft: null,
+  setPendingChatDraft: (pendingChatDraft) => set({ pendingChatDraft }),
+  commandPaletteOpen: false,
+  setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
+  compareModeRequested: false,
+  setCompareModeRequested: (compareModeRequested) => set({ compareModeRequested }),
 }));

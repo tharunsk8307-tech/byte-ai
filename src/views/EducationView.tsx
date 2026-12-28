@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { GraduationCap, Trash2, CheckCircle2 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
 import { MarkdownRenderer } from '../components/MarkdownRenderer.tsx';
+import { ResultActionBar } from '../components/ResultActionBar.tsx';
 import type { StudyItem } from '../types/app.ts';
 
 interface QuizQuestion {
@@ -283,6 +284,13 @@ export function EducationView() {
                 {selected.topic}
               </h3>
               <MarkdownRenderer content={String(selected.content.markdown ?? '')} />
+              <ResultActionBar
+                className="mt-4"
+                title={selected.topic}
+                content={String(selected.content.markdown ?? '')}
+                chatPromptPrefix={`Quiz me or explain more about "${selected.topic}":`}
+                filename={`study-${selected.topic}`}
+              />
             </div>
           )}
         </div>

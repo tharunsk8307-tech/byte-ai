@@ -672,6 +672,54 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+
+        @JavascriptInterface
+        fun getAppVersion(): String {
+            return JSONObject()
+                .put("versionName", BuildConfig.VERSION_NAME)
+                .put("versionCode", BuildConfig.VERSION_CODE)
+                .put("packageName", BuildConfig.APPLICATION_ID)
+                .toString()
+        }
+
+        @JavascriptInterface
+        fun shareText(title: String?, text: String?): Boolean {
+            val content = text?.trim().orEmpty()
+            if (content.isEmpty()) return false
+            val safeTitle = title?.trim().orEmpty().ifEmpty { "ByteAI" }.take(120)
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                val currentUri = webView.url?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                if (!isAllowedOrigin(currentUri)) return@post
+                try {
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, safeTitle)
+                        putExtra(Intent.EXTRA_TITLE, safeTitle)
+                        putExtra(Intent.EXTRA_TEXT, content)
+                    }
+                    startActivity(Intent.createChooser(shareIntent, safeTitle))
+                } catch (_: ActivityNotFoundException) {
+                    Toast.makeText(this@MainActivity, R.string.external_link_error, Toast.LENGTH_SHORT).show()
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun openExternalUrl(url: String?) {
+            val raw = url?.trim().orEmpty()
+            if (raw.isEmpty()) return
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                val currentUri = webView.url?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                if (!isAllowedOrigin(currentUri)) return@post
+                val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: return@post
+                if (uri.scheme?.lowercase() in EXTERNAL_SCHEMES) {
+                    openExternalUrl(uri)
+                }
+            }
+        }
     }
 
     private fun formatCredentialException(e: Throwable): String {

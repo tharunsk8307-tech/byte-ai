@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { CalendarDays, Upload, Printer, Trash2 } from 'lucide-react';
 import { authFetch, getAuthToken } from '../lib/firebase.ts';
+import { ResultActionBar } from '../components/ResultActionBar.tsx';
 import type { MeetingItem } from '../types/app.ts';
 
 export function MeetingsView() {
@@ -239,6 +240,24 @@ export function MeetingsView() {
                   </div>
                 </div>
               )}
+              <ResultActionBar
+                title={selected.title || 'Meeting Notes'}
+                content={[
+                  `## Summary\n${selected.summary}`,
+                  selected.keyPoints?.length
+                    ? `## Key Points\n${selected.keyPoints.map((kp) => `- ${kp}`).join('\n')}`
+                    : '',
+                  selected.actionItems?.length
+                    ? `## Action Items\n${selected.actionItems
+                        .map((a) => `- [${a.priority}] ${a.task} (${a.owner}${a.due ? `, due ${a.due}` : ''})`)
+                        .join('\n')}`
+                    : '',
+                ]
+                  .filter(Boolean)
+                  .join('\n\n')}
+                chatPromptPrefix={`Help me draft a follow-up message or plan based on this meeting ("${selected.title || 'Meeting Notes'}"):`}
+                filename={`meeting-${selected.title || 'notes'}`}
+              />
             </div>
           ) : (
             <div className="rounded-xl border border-slate-200 bg-white p-12 text-center text-sm text-slate-500 dark:border-white/[0.07] dark:bg-[#141222]">
