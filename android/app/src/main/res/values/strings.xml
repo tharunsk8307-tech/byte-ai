@@ -17,4 +17,7 @@
     <string name="google_signin_unavailable">Google Sign-In is unavailable on this device. Update Google Play services or use email/password login.</string>
     <string name="google_signin_origin_blocked">Native Google Sign-In is only allowed on byte-stud.ai.studio.</string>
     <string name="google_signin_failed">Google Sign-In failed: %1$s</string>
+    <string name="apk_install_permission">Allow ByteAI to install unknown apps to open downloaded APK files.</string>
+    <string name="apk_open_error">Could not open APK installer. Opening Downloads folder instead.</string>
+    <string name="apk_download_failed">APK download failed. Please check your connection and try again.</string>
 </resources>

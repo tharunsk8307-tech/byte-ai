@@ -69,6 +69,7 @@ export const ALLOWED_DOC_MIMES = new Set([
   'text/csv',
   'application/json',
   'application/pdf',
+  'application/vnd.android.package-archive',
   'image/png',
   'image/jpeg',
   'image/webp',

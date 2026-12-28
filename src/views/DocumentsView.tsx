@@ -1,5 +1,5 @@
 import React, { useState, useRef } from 'react';
-import { Upload, FileText, Trash2, Search, Sparkles } from 'lucide-react';
+import { Upload, FileText, Trash2, Search, Sparkles, Smartphone } from 'lucide-react';
 import { authFetch, getAuthToken } from '../lib/firebase.ts';
 import { MarkdownRenderer } from '../components/MarkdownRenderer.tsx';
 import { ResultActionBar } from '../components/ResultActionBar.tsx';
@@ -38,6 +38,13 @@ export function DocumentsView({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleFileUpload = async (file: File) => {
+    const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setError(
+        `This file is ${(file.size / (1024 * 1024)).toFixed(1)} MB. The maximum upload size is 25 MB.`,
+      );
+      return;
+    }
     setUploading(true);
     setError(null);
     try {
@@ -50,8 +57,19 @@ export function DocumentsView({
         headers: { Authorization: `Bearer ${token}` },
         body: form,
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Upload failed.');
+      const text = await res.text();
+      let data: { error?: string } = {};
+      try {
+        data = text ? (JSON.parse(text) as { error?: string }) : {};
+      } catch {
+        data = {};
+      }
+      if (!res.ok) {
+        if (res.status === 413) {
+          throw new Error('This file is too large to upload (max 25 MB).');
+        }
+        throw new Error(data.error || `Upload failed (HTTP ${res.status}).`);
+      }
       onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Upload failed.');
@@ -138,7 +156,7 @@ export function DocumentsView({
             Document Intelligence & RAG
           </h2>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-            Upload PDFs, images, Markdown, CSV, or text. Files are chunked, embedded with vector search, and stored in PostgreSQL.
+            Upload PDFs, local APKs, images, Markdown, CSV, or text. Files are inspected or chunked, embedded with vector search, and stored in PostgreSQL.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -162,7 +180,7 @@ export function DocumentsView({
             ref={fileInputRef}
             type="file"
             className="hidden"
-            accept=".pdf,.txt,.md,.csv,.json,.png,.jpg,.jpeg,.webp"
+            accept=".pdf,.apk,application/vnd.android.package-archive,.txt,.md,.csv,.json,.png,.jpg,.jpeg,.webp"
             onChange={(e) => {
               const f = e.target.files?.[0];
               if (f) handleFileUpload(f);
@@ -310,7 +328,7 @@ export function DocumentsView({
               Drop a document here or click Upload File
             </p>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Supports PDF, PNG/JPG OCR, TXT, Markdown, CSV, and JSON (up to 12 MB).
+              Supports PDF, local APK (structure & permissions analysis), PNG/JPG OCR, TXT, Markdown, CSV, and JSON (up to 25 MB).
             </p>
           </div>
         ) : (
@@ -325,9 +343,17 @@ export function DocumentsView({
                     className="mt-1 rounded border-slate-300 text-indigo-600"
                   />
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
-                      {doc.title}
-                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {(doc.mimeType === 'application/vnd.android.package-archive' || /\.apk$/i.test(doc.filename)) && (
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                          <Smartphone className="h-3 w-3" />
+                          APK
+                        </span>
+                      )}
+                      <p className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
+                        {doc.title}
+                      </p>
+                    </div>
                     <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                       {doc.collectionName} · {doc.chunkCount} chunks · {formatBytes(doc.sizeBytes)} ·{' '}
                       {new Date(doc.createdAt).toLocaleDateString()}

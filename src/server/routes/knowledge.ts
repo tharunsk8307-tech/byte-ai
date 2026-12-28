@@ -13,6 +13,7 @@ import {
   keywordScore,
 } from '../gemini.ts';
 import { ALLOWED_DOC_MIMES, sanitizeApiError } from '../security.ts';
+import { inspectApkBuffer, isApkZipBuffer } from '../utils/apkInspector.ts';
 import { estimateTokenCount, logAudit, recordUsage } from '../../db/queries.ts';
 import { enforceRateLimitAndQuota } from '../quotas.ts';
 
@@ -21,7 +22,7 @@ router.use(requireAuth);
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 12 * 1024 * 1024 },
+  limits: { fileSize: 25 * 1024 * 1024 },
 });
 
 router.get('/documents', async (req: AuthRequest, res) => {
@@ -51,7 +52,25 @@ router.get('/documents', async (req: AuthRequest, res) => {
   }
 });
 
-router.post('/documents', enforceRateLimitAndQuota({ feature: 'rag_upload' }), upload.single('file'), async (req: AuthRequest, res) => {
+router.post(
+  '/documents',
+  enforceRateLimitAndQuota({ feature: 'rag_upload' }),
+  (req, res, next) => {
+    upload.single('file')(req, res, (err: unknown) => {
+      if (err) {
+        if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+          res.status(413).json({ error: 'This file is too large. Maximum upload size is 25 MB.' });
+          return;
+        }
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Could not read uploaded file.',
+        });
+        return;
+      }
+      next();
+    });
+  },
+  async (req: AuthRequest, res) => {
   try {
     const userId = req.dbUser!.id;
     const collectionName =
@@ -66,16 +85,32 @@ router.post('/documents', enforceRateLimitAndQuota({ feature: 'rag_upload' }), u
     let extractedText = '';
 
     if (req.file) {
-      mimeType = req.file.mimetype;
-      if (!ALLOWED_DOC_MIMES.has(mimeType)) {
+      filename = req.file.originalname.slice(0, 140);
+      const isApkFile =
+        req.file.mimetype === 'application/vnd.android.package-archive' ||
+        /\.apk$/i.test(filename);
+      mimeType = isApkFile ? 'application/vnd.android.package-archive' : req.file.mimetype;
+      if (!isApkFile && !ALLOWED_DOC_MIMES.has(mimeType)) {
         res.status(400).json({ error: `Unsupported file type (${mimeType}).` });
         return;
       }
-      filename = req.file.originalname.slice(0, 140);
       title = (typeof req.body?.title === 'string' && req.body.title.trim()) || filename;
       sizeBytes = req.file.size;
 
-      if (
+      if (isApkFile) {
+        if (!isApkZipBuffer(req.file.buffer)) {
+          res.status(400).json({ error: 'Invalid APK file. Please select a valid Android .apk package.' });
+          return;
+        }
+        try {
+          extractedText = inspectApkBuffer(req.file.buffer, filename);
+        } catch (apkErr) {
+          res.status(400).json({
+            error: apkErr instanceof Error ? apkErr.message : 'Could not inspect this APK file.',
+          });
+          return;
+        }
+      } else if (
         mimeType === 'text/plain' ||
         mimeType === 'text/markdown' ||
         mimeType === 'text/csv' ||

@@ -5,9 +5,11 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.ConnectivityManager
@@ -22,6 +24,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.provider.MediaStore
+import android.provider.Settings
 import android.util.Base64
 import android.view.View
 import android.webkit.CookieManager
@@ -44,6 +47,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -75,6 +79,7 @@ class MainActivity : AppCompatActivity() {
         private const val JS_BRIDGE_NAME = "ByteAIAndroid"
         private const val MAX_SPLASH_MS = 1800L
         private const val MAX_DATA_DOWNLOAD_BYTES = 25 * 1024 * 1024
+        private const val APK_MIME_TYPE = "application/vnd.android.package-archive"
         private val EXTERNAL_SCHEMES = setOf("http", "https", "mailto", "tel", "sms")
     }
 
@@ -96,6 +101,61 @@ class MainActivity : AppCompatActivity() {
     private var networkCallbackRegistered = false
     private lateinit var credentialManager: CredentialManager
     private var isGoogleSignInInProgress = false
+    private val pendingApkDownloadIds = mutableSetOf<Long>()
+    private var downloadReceiverRegistered = false
+
+    private val downloadCompleteReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != DownloadManager.ACTION_DOWNLOAD_COMPLETE) return
+            val downloadId = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
+            if (downloadId == -1L || !pendingApkDownloadIds.remove(downloadId)) return
+
+            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return
+            val query = DownloadManager.Query().setFilterById(downloadId)
+            val cursor = runCatching { dm.query(query) }.getOrNull() ?: return
+            cursor.use {
+                if (!it.moveToFirst()) return
+                val statusIndex = it.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                val status = if (statusIndex != -1) it.getInt(statusIndex) else -1
+                if (status == DownloadManager.STATUS_FAILED) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        R.string.apk_download_failed,
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return
+                }
+                if (status != DownloadManager.STATUS_SUCCESSFUL) {
+                    return
+                }
+
+                // Prefer resolving the real downloaded file via FileProvider for Android 10–15 PackageInstaller
+                val localUriIdx = it.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI)
+                val localUriStr = if (localUriIdx != -1) it.getString(localUriIdx) else null
+                val localFile = localUriStr?.let { raw ->
+                    runCatching { Uri.parse(raw).path?.let { p -> File(p) } }.getOrNull()
+                }
+                val targetUri = when {
+                    localFile != null && localFile.exists() -> {
+                        runCatching {
+                            FileProvider.getUriForFile(
+                                this@MainActivity,
+                                "$packageName.fileprovider",
+                                localFile
+                            )
+                        }.getOrNull() ?: runCatching { dm.getUriForDownloadedFile(downloadId) }.getOrNull()
+                    }
+                    else -> runCatching { dm.getUriForDownloadedFile(downloadId) }.getOrNull()
+                }
+
+                if (targetUri != null) {
+                    openApkInstaller(targetUri)
+                } else {
+                    openDownloadsFolderFallback()
+                }
+            }
+        }
+    }
 
     private data class PendingDownload(
         val url: String,
@@ -206,6 +266,7 @@ class MainActivity : AppCompatActivity() {
         setupWebView()
         setupBackNavigation()
         registerNetworkCallback()
+        registerDownloadCompleteReceiver()
 
         retryButton.setOnClickListener { retryConnection() }
 
@@ -316,35 +377,79 @@ class MainActivity : AppCompatActivity() {
                 val allowMultiple =
                     fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
                 val acceptTypes = fileChooserParams?.acceptTypes
+                    ?.flatMap { raw -> raw.split(',') }
                     ?.map { it.trim() }
                     ?.filter { it.isNotEmpty() }
                     ?: emptyList()
 
-                val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                val resolvedMimes = linkedSetOf<String>()
+                var hasUnknownExtension = false
+                for (entry in acceptTypes) {
+                    when {
+                        entry.equals(".apk", ignoreCase = true) -> {
+                            resolvedMimes.add(APK_MIME_TYPE)
+                            resolvedMimes.add("application/octet-stream")
+                        }
+                        entry.startsWith(".") -> {
+                            val ext = entry.removePrefix(".").lowercase()
+                            val mapped = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                            if (mapped != null) {
+                                resolvedMimes.add(mapped)
+                            } else {
+                                hasUnknownExtension = true
+                            }
+                        }
+                        entry.contains('/') -> resolvedMimes.add(entry.lowercase())
+                        else -> hasUnknownExtension = true
+                    }
+                }
+
+                val allowsApk = acceptTypes.any {
+                    it.equals(".apk", ignoreCase = true) ||
+                        it.equals(APK_MIME_TYPE, ignoreCase = true)
+                }
+
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
-                    if (acceptTypes.isEmpty()) {
-                        type = "*/*"
-                    } else if (acceptTypes.size == 1) {
-                        type = acceptTypes[0]
-                    } else {
-                        type = "*/*"
-                        putExtra(Intent.EXTRA_MIME_TYPES, acceptTypes.toTypedArray())
+                    when {
+                        resolvedMimes.isEmpty() || hasUnknownExtension || allowsApk -> {
+                            type = "*/*"
+                        }
+                        resolvedMimes.size == 1 -> {
+                            type = resolvedMimes.first()
+                        }
+                        else -> {
+                            type = "*/*"
+                            putExtra(Intent.EXTRA_MIME_TYPES, resolvedMimes.toTypedArray())
+                        }
                     }
                 }
 
                 return try {
-                    fileChooserLauncher.launch(Intent.createChooser(intent, null))
+                    // Launch ACTION_OPEN_DOCUMENT directly so Android preserves read URI grants and shows local Downloads/APK files cleanly
+                    fileChooserLauncher.launch(intent)
                     true
                 } catch (_: ActivityNotFoundException) {
-                    this@MainActivity.filePathCallback?.onReceiveValue(null)
-                    this@MainActivity.filePathCallback = null
-                    Toast.makeText(
-                        this@MainActivity,
-                        R.string.file_picker_error,
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    false
+                    val fallback = Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
+                        type = "*/*"
+                    }
+                    try {
+                        fileChooserLauncher.launch(Intent.createChooser(fallback, null))
+                        true
+                    } catch (_: ActivityNotFoundException) {
+                        this@MainActivity.filePathCallback?.onReceiveValue(null)
+                        this@MainActivity.filePathCallback = null
+                        Toast.makeText(
+                            this@MainActivity,
+                            R.string.file_picker_error,
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        false
+                    }
                 }
             }
 
@@ -440,15 +545,28 @@ class MainActivity : AppCompatActivity() {
 
     private fun executeDownload(download: PendingDownload) {
         try {
-            val fileName = sanitizeFileName(
-                URLUtil.guessFileName(
-                    download.url,
-                    download.contentDisposition,
-                    download.mimeType
-                )
+            val parsedUrl = Uri.parse(download.url)
+            val urlLooksApk = parsedUrl.lastPathSegment?.endsWith(".apk", ignoreCase = true) == true
+            val dispositionLooksApk = download.contentDisposition.contains(".apk", ignoreCase = true)
+            val rawFileName = URLUtil.guessFileName(
+                download.url,
+                download.contentDisposition,
+                download.mimeType
             )
-            val request = DownloadManager.Request(Uri.parse(download.url)).apply {
-                setMimeType(download.mimeType)
+            val isApk = urlLooksApk ||
+                dispositionLooksApk ||
+                rawFileName.endsWith(".apk", ignoreCase = true) ||
+                download.mimeType.equals(APK_MIME_TYPE, ignoreCase = true)
+
+            var fileName = sanitizeFileName(rawFileName)
+            if (isApk && !fileName.endsWith(".apk", ignoreCase = true)) {
+                val stem = fileName.substringBeforeLast('.').ifBlank { "byteai-app" }
+                fileName = "$stem.apk"
+            }
+            val effectiveMime = if (isApk) APK_MIME_TYPE else download.mimeType
+
+            val request = DownloadManager.Request(parsedUrl).apply {
+                setMimeType(effectiveMime)
                 val cookies = CookieManager.getInstance().getCookie(download.url)
                 if (!cookies.isNullOrEmpty()) {
                     addRequestHeader("Cookie", cookies)
@@ -465,7 +583,10 @@ class MainActivity : AppCompatActivity() {
             }
 
             val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            dm.enqueue(request)
+            val downloadId = dm.enqueue(request)
+            if (isApk) {
+                pendingApkDownloadIds.add(downloadId)
+            }
             Toast.makeText(
                 this,
                 getString(R.string.download_started, fileName),
@@ -473,6 +594,69 @@ class MainActivity : AppCompatActivity() {
             ).show()
         } catch (_: Exception) {
             Toast.makeText(this, R.string.download_failed, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun registerDownloadCompleteReceiver() {
+        if (downloadReceiverRegistered) return
+        val filter = IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(downloadCompleteReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(downloadCompleteReceiver, filter)
+            }
+            downloadReceiverRegistered = true
+        } catch (_: Exception) {
+            downloadReceiverRegistered = false
+        }
+    }
+
+    private fun openDownloadsFolderFallback() {
+        Toast.makeText(this, R.string.apk_open_error, Toast.LENGTH_LONG).show()
+        val viewDownloads = Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { startActivity(viewDownloads) }
+    }
+
+    private fun openApkInstaller(apkUri: Uri) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !packageManager.canRequestPackageInstalls()
+        ) {
+            Toast.makeText(this, R.string.apk_install_permission, Toast.LENGTH_LONG).show()
+            val settingsIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { startActivity(settingsIntent) }
+            return
+        }
+
+        val installUri = if (apkUri.scheme == "file" && apkUri.path != null) {
+            runCatching {
+                FileProvider.getUriForFile(
+                    this,
+                    "$packageName.fileprovider",
+                    File(apkUri.path!!)
+                )
+            }.getOrNull() ?: apkUri
+        } else {
+            apkUri
+        }
+
+        try {
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(installUri, APK_MIME_TYPE)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(installIntent)
+        } catch (_: Exception) {
+            openDownloadsFolderFallback()
         }
     }
 
@@ -872,6 +1056,15 @@ class MainActivity : AppCompatActivity() {
             }
             networkCallbackRegistered = false
         }
+        if (downloadReceiverRegistered) {
+            try {
+                unregisterReceiver(downloadCompleteReceiver)
+            } catch (_: Exception) {
+                // Ignore if already unregistered
+            }
+            downloadReceiverRegistered = false
+        }
+        pendingApkDownloadIds.clear()
         pendingAudioPermissionRequest?.deny()
         pendingAudioPermissionRequest = null
         filePathCallback?.onReceiveValue(null)
