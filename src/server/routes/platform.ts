@@ -20,7 +20,7 @@ import { isCohereConfigured } from '../cohere.ts';
 import { isOpenRouterConfigured } from '../openrouter.ts';
 import { isGroqConfigured } from '../groq.ts';
 import { isOllamaConfigured } from '../ollama.ts';
-import { isAiHordeConfigured } from '../horde.ts';
+import { isCloudflareConfigured } from '../cloudflare.ts';
 import { generateInviteCode, invalidateUserCache, logAudit, toSafeUser } from '../../db/queries.ts';
 import { isPrivateOrLoopbackHost, validateExternalEndpointUrl } from '../security.ts';
 
@@ -112,7 +112,7 @@ router.get('/models', async (req: AuthRequest, res) => {
       openrouterConfigured: isOpenRouterConfigured(),
       groqConfigured: isGroqConfigured(),
       ollamaConfigured: isOllamaConfigured(),
-      aiHordeConfigured: isAiHordeConfigured(),
+      cloudflareConfigured: isCloudflareConfigured(),
       customProviders,
     });
   } catch {

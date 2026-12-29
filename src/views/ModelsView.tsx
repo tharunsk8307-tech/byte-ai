@@ -37,7 +37,7 @@ export function ModelsView() {
   const [openrouterConfigured, setOpenrouterConfigured] = useState(false);
   const [groqConfigured, setGroqConfigured] = useState(false);
   const [ollamaConfigured, setOllamaConfigured] = useState(false);
-  const [aiHordeConfigured, setAiHordeConfigured] = useState(false);
+  const [cloudflareConfigured, setCloudflareConfigured] = useState(false);
   const [loading, setLoading] = useState(false);
   const [filter, setFilter] = useState<'all' | 'active' | 'cohere' | 'openrouter' | 'groq' | 'ollama-cloud' | 'self-hosted'>('all');
   const [showAdd, setShowAdd] = useState(false);
@@ -62,7 +62,7 @@ export function ModelsView() {
         setOpenrouterConfigured(Boolean(data.openrouterConfigured));
         setGroqConfigured(Boolean(data.groqConfigured));
         setOllamaConfigured(Boolean(data.ollamaConfigured));
-        setAiHordeConfigured(Boolean(data.aiHordeConfigured));
+        setCloudflareConfigured(Boolean(data.cloudflareConfigured));
       }
     } catch {
       setError('Could not load model catalog.');
@@ -176,16 +176,21 @@ export function ModelsView() {
       accent: 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400',
     },
     {
-      id: 'ai-horde',
-      name: 'AI Horde',
+      id: 'cloudflare',
+      name: 'Cloudflare Workers AI',
       category: 'Image Generation',
-      description: 'Community-powered async image generation for ByteAI Image Prompt Studio.',
-      enabled: aiHordeConfigured,
-      secretLabel: aiHordeConfigured ? 'API key configured' : 'Secret required',
-      secretEnv: 'AI_HORDE_API_KEY',
-      defaultModel: 'auto',
-      availableModels: ['auto', 'Deliberate', 'DreamShaper', 'Realistic Vision', 'stable_diffusion', 'AlbedoBase XL (SDXL)'],
-      accent: 'bg-fuchsia-500/15 text-fuchsia-600 dark:text-fuchsia-400',
+      description: 'Fast serverless edge image generation for ByteAI Vision & Image Studio.',
+      enabled: cloudflareConfigured,
+      secretLabel: cloudflareConfigured ? 'API token configured' : 'Secrets required',
+      secretEnv: 'CLOUDFLARE_API_TOKEN',
+      defaultModel: '@cf/black-forest-labs/flux-1-schnell',
+      availableModels: [
+        '@cf/black-forest-labs/flux-1-schnell',
+        '@cf/bytedance/stable-diffusion-xl-lightning',
+        '@cf/stabilityai/stable-diffusion-xl-base-1.0',
+        '@cf/lykon/dreamshaper-8-lcm',
+      ],
+      accent: 'bg-orange-500/15 text-orange-600 dark:text-orange-400',
     },
     {
       id: 'ollama-local',

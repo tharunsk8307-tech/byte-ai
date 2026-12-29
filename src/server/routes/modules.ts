@@ -30,11 +30,12 @@ import {
 import { ensureBuiltInAgents, estimateTokenCount, recordUsage, logAudit } from '../../db/queries.ts';
 import { ALLOWED_AUDIO_MIMES, ALLOWED_IMAGE_MIMES, sanitizeApiError } from '../security.ts';
 import {
-  AI_HORDE_MODELS,
-  checkAiHordeImageJob,
-  isAiHordeConfigured,
-  startAiHordeImageJob,
-} from '../horde.ts';
+  CLOUDFLARE_MODEL_MAP,
+  DEFAULT_CLOUDFLARE_MODEL_ID,
+  generateCloudflareImage,
+  getPublicCloudflareModels,
+  isCloudflareConfigured,
+} from '../cloudflare.ts';
 import { enforceRateLimitAndQuota } from '../quotas.ts';
 import { RequestTimer } from '../timing.ts';
 
@@ -1147,54 +1148,55 @@ router.post('/vision/generate-prompt', enforceRateLimitAndQuota({ feature: 'visi
   }
 });
 
-const hordeGenerateSchema = z.object({
+const cloudflareGenerateSchema = z.object({
   prompt: z.string().trim().min(3, 'Please provide a prompt to generate an image.').max(1500),
   negativePrompt: z.string().trim().max(800).optional(),
   aspectRatio: z.enum(['1:1', '16:9', '9:16', '4:3', '3:4', '21:9']).default('1:1'),
-  steps: z.number().int().min(10).max(40).default(20),
-  model: z.string().trim().max(100).default('auto'),
+  steps: z.number().int().min(1).max(20).optional(),
+  model: z
+    .string()
+    .trim()
+    .refine((val) => CLOUDFLARE_MODEL_MAP.has(val), 'Unsupported Cloudflare image model.')
+    .default(DEFAULT_CLOUDFLARE_MODEL_ID),
 });
 
-router.get('/vision/horde/status', (_req: AuthRequest, res) => {
+router.get('/vision/cloudflare/status', (_req: AuthRequest, res) => {
   res.json({
-    configured: isAiHordeConfigured(),
-    models: AI_HORDE_MODELS,
+    configured: isCloudflareConfigured(),
+    models: getPublicCloudflareModels(),
   });
 });
 
-router.post('/vision/horde/generate', enforceRateLimitAndQuota({ feature: 'vision_horde' }), async (req: AuthRequest, res) => {
-  const parsed = hordeGenerateSchema.safeParse(req.body);
+router.post('/vision/cloudflare/generate', enforceRateLimitAndQuota({ feature: 'vision_cloudflare' }), async (req: AuthRequest, res) => {
+  const parsed = cloudflareGenerateSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid AI Horde generation request.' });
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid Cloudflare image generation request.' });
     return;
   }
 
   try {
-    const job = await startAiHordeImageJob(parsed.data);
+    const result = await generateCloudflareImage(parsed.data);
     await recordUsage(
       req.dbUser!.id,
-      `aihorde:${parsed.data.model || 'auto'}`,
+      `cloudflare:${result.model}`,
       'vision',
       estimateTokenCount(parsed.data.prompt),
       256,
-      'aihorde',
+      'cloudflare',
       req.resolvedWorkspaceId ?? null,
     );
-    res.status(202).json(job);
+    res.json(result);
   } catch (error) {
-    const msg = error instanceof Error ? error.message : 'AI Horde generation failed.';
-    const status = /not configured/i.test(msg) ? 503 : /authentication failed/i.test(msg) ? 401 : /rate limit|kudos/i.test(msg) ? 429 : 502;
-    res.status(status).json({ error: msg });
-  }
-});
-
-router.get('/vision/horde/job/:id', async (req: AuthRequest, res) => {
-  try {
-    const status = await checkAiHordeImageJob(String(req.params.id ?? ''));
-    res.json(status);
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : 'Could not check AI Horde job status.';
-    const status = /invalid/i.test(msg) ? 400 : 502;
+    const msg = error instanceof Error ? error.message : 'Cloudflare image generation failed.';
+    const status = /not configured/i.test(msg)
+      ? 503
+      : /format looks invalid/i.test(msg)
+        ? 400
+        : /authentication failed/i.test(msg)
+          ? 401
+          : /rate limit|quota/i.test(msg)
+            ? 429
+            : 502;
     res.status(status).json({ error: msg });
   }
 });

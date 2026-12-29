@@ -14,6 +14,8 @@ import {
   Download,
   Square,
   Lock,
+  X,
+  RefreshCw,
 } from 'lucide-react';
 import { authFetch, getAuthToken } from '../lib/firebase.ts';
 import { MarkdownRenderer } from '../components/MarkdownRenderer.tsx';
@@ -99,25 +101,45 @@ export function VisionView() {
   const [history, setHistory] = useState<GeneratedPromptResult[]>(() => loadPromptHistory());
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // AI Horde image generation state
-  const [hordeConfigured, setHordeConfigured] = useState<boolean | null>(null);
-  const [hordeModels, setHordeModels] = useState<Array<{ id: string; label: string }>>([
-    { id: 'auto', label: 'Auto (Fastest Available)' },
+  // Cloudflare Workers AI image generation state
+  interface CfModelOption {
+    id: string;
+    label: string;
+    defaultSteps: number;
+    minSteps: number;
+    maxSteps: number;
+    supportsNegativePrompt: boolean;
+    supportsDimensions: boolean;
+  }
+  const [cfConfigured, setCfConfigured] = useState<boolean | null>(null);
+  const [cfModels, setCfModels] = useState<CfModelOption[]>([
+    {
+      id: '@cf/black-forest-labs/flux-1-schnell',
+      label: 'FLUX.1 Schnell (Fast & Sharp)',
+      defaultSteps: 4,
+      minSteps: 1,
+      maxSteps: 8,
+      supportsNegativePrompt: false,
+      supportsDimensions: false,
+    },
   ]);
-  const [hordeModel, setHordeModel] = useState('auto');
-  const [hordeSteps, setHordeSteps] = useState(20);
-  const [hordeBusy, setHordeBusy] = useState(false);
-  const [hordeStatusText, setHordeStatusText] = useState('');
-  const [hordeError, setHordeError] = useState<string | null>(null);
-  const [hordeImage, setHordeImage] = useState<{
+  const [cfModel, setCfModel] = useState('@cf/black-forest-labs/flux-1-schnell');
+  const [cfSteps, setCfSteps] = useState(4);
+  const [cfBusy, setCfBusy] = useState(false);
+  const [cfElapsedSec, setCfElapsedSec] = useState(0);
+  const [cfError, setCfError] = useState<string | null>(null);
+  const [cfImage, setCfImage] = useState<{
     url: string;
-    model: string | null;
-    seed: string | null;
+    model: string;
+    modelLabel: string;
+    mimeType: string;
+    width: number;
+    height: number;
+    durationMs: number;
     prompt: string;
-    aspectRatio: string;
   } | null>(null);
-  const hordePollRef = useRef<number | null>(null);
-  const hordeCancelledRef = useRef(false);
+  const cfAbortRef = useRef<AbortController | null>(null);
+  const cfTimerRef = useRef<number | null>(null);
 
   // Vision Analyze state
   const [file, setFile] = useState<File | null>(null);
@@ -139,124 +161,131 @@ export function VisionView() {
 
   useEffect(() => {
     let active = true;
-    authFetch('/api/v1/vision/horde/status')
+    authFetch('/api/v1/vision/cloudflare/status')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (!active || !data) return;
-        setHordeConfigured(Boolean(data.configured));
+        setCfConfigured(Boolean(data.configured));
         if (Array.isArray(data.models) && data.models.length > 0) {
-          setHordeModels(data.models);
+          setCfModels(data.models);
+          const first = data.models[0] as CfModelOption;
+          setCfModel((curr) => (data.models.some((m: CfModelOption) => m.id === curr) ? curr : first.id));
+          setCfSteps(first.defaultSteps);
         }
       })
       .catch(() => {
-        if (active) setHordeConfigured(false);
+        if (active) setCfConfigured(false);
       });
     return () => {
       active = false;
-      hordeCancelledRef.current = true;
-      if (hordePollRef.current) window.clearTimeout(hordePollRef.current);
+      cfAbortRef.current?.abort();
+      if (cfTimerRef.current) window.clearInterval(cfTimerRef.current);
     };
   }, []);
 
-  const stopHordeGeneration = () => {
-    hordeCancelledRef.current = true;
-    if (hordePollRef.current) {
-      window.clearTimeout(hordePollRef.current);
-      hordePollRef.current = null;
+  const clearCfTimer = () => {
+    if (cfTimerRef.current) {
+      window.clearInterval(cfTimerRef.current);
+      cfTimerRef.current = null;
     }
-    setHordeBusy(false);
-    setHordeStatusText('');
   };
 
-  const generateWithHorde = async (targetPrompt?: string, targetNegative?: string, targetRatio?: AspectRatio) => {
-    const usePrompt = (targetPrompt ?? promptResult?.mainPrompt ?? idea).trim();
-    const useNegative = (targetNegative ?? promptResult?.negativePrompt ?? '').trim();
-    const useRatio = targetRatio ?? promptResult?.aspectRatio ?? aspectRatio;
+  const stopCfGeneration = () => {
+    cfAbortRef.current?.abort();
+    cfAbortRef.current = null;
+    clearCfTimer();
+    setCfBusy(false);
+  };
+
+  const activeCfModel = cfModels.find((m) => m.id === cfModel) ?? cfModels[0];
+
+  const getCfStepChoices = (m: CfModelOption): Array<{ value: number; label: string }> => {
+    if (m.maxSteps <= 8) {
+      return [
+        { value: 2, label: '2 steps (Instant)' },
+        { value: 4, label: '4 steps (Balanced)' },
+        { value: 6, label: '6 steps (Crisp)' },
+        { value: 8, label: '8 steps (Max)' },
+      ].filter((s) => s.value >= m.minSteps && s.value <= m.maxSteps);
+    }
+    return [
+      { value: 4, label: '4 steps (Ultra-fast)' },
+      { value: 8, label: '8 steps (Fast)' },
+      { value: 12, label: '12 steps (Balanced)' },
+      { value: 16, label: '16 steps (Crisp)' },
+      { value: 20, label: '20 steps (High detail)' },
+    ].filter((s) => s.value >= m.minSteps && s.value <= m.maxSteps);
+  };
+
+  const handleCfModelChange = (nextModelId: string) => {
+    setCfModel(nextModelId);
+    const nextSpec = cfModels.find((m) => m.id === nextModelId);
+    if (nextSpec) {
+      setCfSteps(nextSpec.defaultSteps);
+    }
+  };
+
+  const generateWithCloudflare = async () => {
+    const usePrompt = (promptResult?.mainPrompt ?? idea).trim();
+    const useNegative = (promptResult?.negativePrompt ?? '').trim();
+    const useRatio = promptResult?.aspectRatio ?? aspectRatio;
+    const useModelSpec = activeCfModel;
+
     if (usePrompt.length < 3) {
-      setHordeError('Enter or generate a prompt first before rendering an image.');
+      setCfError('Enter or generate a prompt first before rendering an image.');
       return;
     }
 
-    stopHordeGeneration();
-    hordeCancelledRef.current = false;
-    setHordeBusy(true);
-    setHordeError(null);
-    setHordeImage(null);
-    setHordeStatusText('Submitting job to AI Horde...');
+    stopCfGeneration();
+    const controller = new AbortController();
+    cfAbortRef.current = controller;
+    setCfBusy(true);
+    setCfError(null);
+    setCfImage(null);
+    setCfElapsedSec(0);
+
+    const startedAt = Date.now();
+    cfTimerRef.current = window.setInterval(() => {
+      setCfElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
 
     try {
-      const startRes = await authFetch('/api/v1/vision/horde/generate', {
+      const res = await authFetch('/api/v1/vision/cloudflare/generate', {
         method: 'POST',
         body: JSON.stringify({
           prompt: usePrompt,
-          negativePrompt: useNegative || undefined,
+          negativePrompt: useModelSpec.supportsNegativePrompt && useNegative ? useNegative : undefined,
           aspectRatio: useRatio,
-          steps: hordeSteps,
-          model: hordeModel,
+          steps: cfSteps,
+          model: useModelSpec.id,
         }),
+        signal: controller.signal,
       });
-      const startData = await startRes.json();
-      if (!startRes.ok) {
-        throw new Error(startData.error || 'Could not start AI Horde image generation.');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not generate image with Cloudflare Workers AI.');
       }
-
-      const jobId = String(startData.id);
-      const startedAt = Date.now();
-      const poll = async () => {
-        if (hordeCancelledRef.current) return;
-        if (Date.now() - startedAt > 180_000) {
-          setHordeBusy(false);
-          setHordeStatusText('');
-          setHordeError('AI Horde took too long to respond (over 3 minutes). Try "Auto (Fastest Available)" or fewer steps.');
-          return;
-        }
-        try {
-          const pollRes = await authFetch(`/api/v1/vision/horde/job/${encodeURIComponent(jobId)}`);
-          const st = await pollRes.json();
-          if (!pollRes.ok) {
-            throw new Error(st.error || 'Failed to check AI Horde job status.');
-          }
-          if (hordeCancelledRef.current) return;
-
-          if (st.done || st.faulted) {
-            setHordeBusy(false);
-            setHordeStatusText('');
-            if (st.error || !st.imageUrl) {
-              setHordeError(st.error || 'AI Horde finished without returning an image.');
-              return;
-            }
-            setHordeImage({
-              url: st.imageUrl,
-              model: st.model || hordeModel,
-              seed: st.seed || null,
-              prompt: usePrompt,
-              aspectRatio: useRatio,
-            });
-            return;
-          }
-
-          const parts: string[] = [];
-          if (st.processing > 0) parts.push('Rendering on volunteer GPU');
-          else parts.push(`In queue (#${Math.max(1, st.queuePosition || st.waiting || 1)})`);
-          if (st.waitTime > 0) parts.push(`~${st.waitTime}s est.`);
-          setHordeStatusText(parts.join(' · '));
-          if (st.error) {
-            setHordeError(st.error);
-          }
-          hordePollRef.current = window.setTimeout(poll, 2500);
-        } catch (pollErr) {
-          if (hordeCancelledRef.current) return;
-          setHordeBusy(false);
-          setHordeStatusText('');
-          setHordeError(pollErr instanceof Error ? pollErr.message : 'Lost connection while polling AI Horde.');
-        }
-      };
-
-      hordePollRef.current = window.setTimeout(poll, 2000);
+      if (!controller.signal.aborted) {
+        setCfImage({
+          url: String(data.imageUrl),
+          model: String(data.model || useModelSpec.id),
+          modelLabel: useModelSpec.label,
+          mimeType: String(data.mimeType || 'image/jpeg'),
+          width: Number(data.width || 1024),
+          height: Number(data.height || 1024),
+          durationMs: Number(data.durationMs || Date.now() - startedAt),
+          prompt: usePrompt,
+        });
+      }
     } catch (err) {
-      setHordeBusy(false);
-      setHordeStatusText('');
-      setHordeError(err instanceof Error ? err.message : 'AI Horde generation failed.');
+      if (controller.signal.aborted) return;
+      setCfError(err instanceof Error ? err.message : 'Cloudflare image generation failed.');
+    } finally {
+      if (cfAbortRef.current === controller) {
+        cfAbortRef.current = null;
+        clearCfTimer();
+        setCfBusy(false);
+      }
     }
   };
 
@@ -644,39 +673,40 @@ export function VisionView() {
                     </div>
                   )}
 
-                  {/* AI Horde Render Controls */}
+                  {/* Cloudflare Workers AI Render Controls */}
                   <div className="mt-5 border-t border-slate-200 pt-4 dark:border-white/[0.07]">
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div className="flex flex-wrap items-center gap-2">
                         <select
-                          value={hordeModel}
-                          onChange={(e) => setHordeModel(e.target.value)}
-                          aria-label="Select AI Horde model"
+                          value={cfModel}
+                          onChange={(e) => handleCfModelChange(e.target.value)}
+                          aria-label="Select Cloudflare Workers AI model"
                           className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-800 focus:border-[#7C5CFF] focus:outline-none dark:border-white/[0.08] dark:bg-[#0E0C18] dark:text-slate-200"
                         >
-                          {hordeModels.map((m) => (
+                          {cfModels.map((m) => (
                             <option key={m.id} value={m.id}>
                               {m.label}
                             </option>
                           ))}
                         </select>
                         <select
-                          value={hordeSteps}
-                          onChange={(e) => setHordeSteps(Number(e.target.value))}
+                          value={cfSteps}
+                          onChange={(e) => setCfSteps(Number(e.target.value))}
                           aria-label="Select generation steps"
                           className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-800 focus:border-[#7C5CFF] focus:outline-none dark:border-white/[0.08] dark:bg-[#0E0C18] dark:text-slate-200"
                         >
-                          <option value={15}>15 steps (Fast)</option>
-                          <option value={20}>20 steps (Balanced)</option>
-                          <option value={25}>25 steps (Crisp)</option>
-                          <option value={30}>30 steps (High detail)</option>
+                          {getCfStepChoices(activeCfModel).map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
                         </select>
                       </div>
 
-                      {hordeBusy ? (
+                      {cfBusy ? (
                         <button
                           type="button"
-                          onClick={stopHordeGeneration}
+                          onClick={stopCfGeneration}
                           className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700"
                         >
                           <Square className="h-3.5 w-3.5" />
@@ -685,56 +715,87 @@ export function VisionView() {
                       ) : (
                         <button
                           type="button"
-                          onClick={() => generateWithHorde()}
-                          disabled={hordeConfigured === false}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7C5CFF] to-fuchsia-600 px-4 py-2 text-xs font-semibold text-white shadow-md shadow-[#7C5CFF]/25 hover:brightness-110 disabled:opacity-45"
+                          onClick={generateWithCloudflare}
+                          disabled={cfConfigured === false}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7C5CFF] to-orange-500 px-4 py-2 text-xs font-semibold text-white shadow-md shadow-[#7C5CFF]/25 hover:brightness-110 disabled:opacity-45"
                         >
                           <ImageIcon className="h-3.5 w-3.5" />
-                          <span>Generate Image (AI Horde)</span>
+                          <span>Generate Image (Cloudflare AI)</span>
                         </button>
                       )}
                     </div>
 
-                    {hordeConfigured === false && (
+                    {cfConfigured === false && (
                       <p className="mt-2.5 flex items-center gap-1.5 text-[11px] text-amber-600 dark:text-amber-400">
                         <Lock className="h-3.5 w-3.5 shrink-0" />
-                        <span>Add AI_HORDE_API_KEY in Settings &gt; Secrets to enable AI Horde image rendering.</span>
+                        <span>
+                          Add CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in Settings &gt; Secrets to enable Cloudflare Workers AI image generation.
+                        </span>
                       </p>
                     )}
 
-                    {hordeError && (
-                      <div className="mt-3 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
-                        {hordeError}
+                    {cfError && (
+                      <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50/90 px-3.5 py-3 text-xs text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/35 dark:text-amber-100">
+                        <div className="flex items-start justify-between gap-2">
+                          <p className="leading-relaxed">{cfError}</p>
+                          <button
+                            type="button"
+                            onClick={() => setCfError(null)}
+                            aria-label="Dismiss message"
+                            className="shrink-0 rounded-lg p-1 text-amber-700 hover:bg-amber-200/70 dark:text-amber-300 dark:hover:bg-amber-500/20"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={generateWithCloudflare}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 dark:border-amber-500/40 dark:bg-[#141222] dark:text-amber-200 dark:hover:bg-amber-500/20"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                            <span>Retry</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setCfError(null)}
+                            className="rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-amber-800 hover:underline dark:text-amber-300"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
                       </div>
                     )}
 
-                    {hordeBusy && (
+                    {cfBusy && (
                       <div className="mt-4 space-y-2.5">
-                        <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
-                          <span className="font-medium">Generating with AI Horde...</span>
-                          <span className="tabular-nums text-[#7C5CFF] dark:text-[#A78BFA]">{hordeStatusText}</span>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+                          <span className="font-medium">
+                            Generating with Cloudflare Workers AI ({cfElapsedSec}s)...
+                          </span>
+                          <span className="tabular-nums text-[#7C5CFF] dark:text-[#A78BFA]">
+                            {activeCfModel.label}
+                          </span>
                         </div>
                         <Skeleton className="h-64 w-full rounded-2xl" />
                       </div>
                     )}
 
-                    {!hordeBusy && hordeImage && (
+                    {!cfBusy && cfImage && (
                       <div className="mt-4 space-y-3 rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-white/[0.07] dark:bg-[#0E0C18]">
                         <img
-                          src={hordeImage.url}
-                          alt={hordeImage.prompt.slice(0, 120)}
+                          src={cfImage.url}
+                          alt={cfImage.prompt.slice(0, 120)}
                           className="mx-auto max-h-[420px] w-full rounded-xl object-contain"
                         />
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
                           <span>
-                            Model: <strong className="text-slate-700 dark:text-slate-200">{hordeImage.model}</strong>
-                            {hordeImage.seed ? ` · Seed: ${hordeImage.seed}` : ''}
+                            Model: <strong className="text-slate-700 dark:text-slate-200">{cfImage.modelLabel}</strong>
+                            {` · ${cfImage.width}×${cfImage.height} · ${(cfImage.durationMs / 1000).toFixed(1)}s`}
                           </span>
                           <a
-                            href={hordeImage.url}
-                            download="byteai-horde-image.webp"
-                            target="_blank"
-                            rel="noreferrer"
+                            href={cfImage.url}
+                            download={`byteai-cloudflare-image.${cfImage.mimeType === 'image/png' ? 'png' : cfImage.mimeType === 'image/webp' ? 'webp' : 'jpg'}`}
                             className="inline-flex items-center gap-1.5 rounded-lg border border-[#7C5CFF]/35 bg-[#7C5CFF]/10 px-2.5 py-1 font-semibold text-[#6D28D9] hover:bg-[#7C5CFF]/20 dark:text-[#C4B5FD]"
                           >
                             <Download className="h-3 w-3" />
